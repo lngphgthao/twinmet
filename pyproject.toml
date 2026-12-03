@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "twinmet"
+version = "0.1.0"
+description = "Small brain metastasis detection on single-sequence T1-post MRI with appearance-matched 3D context learning (CS406)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "scikit-learn",
+    "scikit-image",
+    "SimpleITK",
+    "pyyaml",
+    "tqdm",
+    "matplotlib",
+    "openpyxl",
+]
+
+[project.optional-dependencies]
+detector = ["nnunetv2>=2.5"]
+demo = ["gradio>=4"]
+dev = ["pytest"]
+
+[project.scripts]
+twinmet = "twinmet.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+twinmet = ["detector/*.py"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

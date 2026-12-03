@@ -1,0 +1,406 @@
+"""End-to-end stages. Every stage reads/writes under cfg.paths.work_dir so a notebook session can
+stop after any stage and the next session continues from the saved files.
+
+Stages (see README for the run order on Kaggle / Colab):
+    inventory -> split -> nnunet_prepare -> nnunet_train(fold k) -> nnunet_predict(split)
+    -> build_cache(oof | val | test | beamster) -> mine_pairs -> train_scorers
+    -> score(split) -> evaluate
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import pickle
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from . import baselines, env, pairs as P
+from .cache import process_scan
+from .config import REPO_ROOT, Config, work_path
+from .data import inventory as inv
+from .data import split as sp
+from .detector import nnunet as nn
+from .eval import froc
+
+
+# ------------------------------------------------------------------ helpers
+def _w(cfg, *p) -> Path:
+    return work_path(cfg, *p)
+
+
+def _scratch(cfg, *p) -> Path:
+    q = Path(cfg["paths"]["scratch_dir"]).joinpath(*p)
+    q.parent.mkdir(parents=True, exist_ok=True)
+    return q
+
+
+def load_split(cfg) -> pd.DataFrame:
+    return pd.read_csv(_w(cfg, "manifests", "split.csv"))
+
+
+def _nn_env(cfg) -> dict:
+    return env.set_nnunet_env(cfg["paths"]["scratch_dir"], cfg["paths"]["work_dir"])
+
+
+# ------------------------------------------------------------------ 1. inventory + split
+def run_inventory(cfg, which: str = "ucsf", workers: int = 4) -> tuple[pd.DataFrame, pd.DataFrame]:
+    d = cfg["data"][which]
+    root = cfg["paths"][f"{which}_root"]
+    if not root:
+        raise FileNotFoundError(f"paths.{which}_root is not set (attach the dataset or pass --set paths.{which}_root=...)")
+    scans, les = inv.build_inventory(root, d["t1post"], d["seg"], d["lesion_labels"],
+                                     patient_sep=d.get("patient_id_sep", "_"),
+                                     test_hint=d.get("official_test_hint"), workers=workers,
+                                     patient_regex=d.get("patient_id_regex"))
+    xlsx = d.get("metadata_xlsx")
+    hits = sorted(Path(root).rglob(xlsx)) if xlsx else []   # upload may add a nesting level
+    if xlsx and not hits:
+        print(f"WARNING metadata table {xlsx} not found under {root}")
+    if hits:
+        meta = inv.ucsf_metadata(hits[0])
+        scans = scans.merge(meta, on="scan_id", how="left")
+        if "n_mets_table" in scans:
+            diff = (scans.n_lesions - scans.n_mets_table).abs()
+            print(f"lesion count vs subject table: equal in {(diff == 0).mean():.1%} scans, "
+                  f"|diff|>2 in {int((diff > 2).sum())} (26-connected components vs. annotated metastases)")
+    if which == "beamster":  # keep the A/B cohort if it is encoded in the path
+        scans["cohort"] = scans.t1post.str.extract(r"[/\\](A|B)[/\\_]", expand=False).fillna("?")
+    scans.to_csv(_w(cfg, "manifests", f"{which}_scans.csv"), index=False)
+    les.to_csv(_w(cfg, "manifests", f"{which}_lesions.csv"), index=False)
+    print(inv.summarize(scans, les, cfg["data"]["small_lesion_mm3"]))
+    return scans, les
+
+
+def run_split(cfg) -> pd.DataFrame:
+    scans = pd.read_csv(_w(cfg, "manifests", "ucsf_scans.csv"))
+    les = pd.read_csv(_w(cfg, "manifests", "ucsf_lesions.csv"))
+    scans = scans[scans.seg.notna() | scans.official_test]
+    s = cfg["split"]
+    locked = REPO_ROOT / s["locked_file"] if s.get("locked_file") else None
+    if locked is not None and locked.exists():  # split committed to the repo -> identical on every machine
+        ids = pd.read_csv(locked, dtype={"scan_id": str, "patient_id": str})
+        df = scans.astype({"scan_id": str}).merge(ids[["scan_id", "split", "fold"]], on="scan_id", how="left")
+        if df.split.isna().any():
+            raise RuntimeError(f"{int(df.split.isna().sum())} scans are not in {locked}")
+        sp._check_no_leak(df)
+        print(f"using locked split {locked}")
+    else:
+        df = sp.make_split(scans, les, small_mm3=cfg["data"]["small_lesion_mm3"], test_frac=s["test_frac"],
+                           val_frac=s["val_frac"], oof_folds=s["oof_folds"], stratify_on=s["stratify_on"],
+                           seed=cfg["project"]["seed"])
+    out = _w(cfg, "manifests", "split.csv")
+    if out.exists():
+        old = pd.read_csv(out)
+        if not old[["scan_id", "split", "fold"]].equals(df[["scan_id", "split", "fold"]]):
+            raise RuntimeError(f"{out} exists and differs - the split is locked. Delete it deliberately to re-split.")
+    df.to_csv(out, index=False)
+    rep = sp.split_report(df, les, cfg["data"]["small_lesion_mm3"])
+    rep.to_csv(_w(cfg, "manifests", "split_report.csv"))
+    print(rep)
+    return df
+
+
+# ------------------------------------------------------------------ 2. nnU-Net detector
+def nnunet_prepare(cfg, num_proc: int = 4) -> None:
+    envs = _nn_env(cfg)
+    d = cfg["detector"]
+    df = load_split(cfg)
+    nn.export_dataset(df, envs["nnUNet_raw"], d["dataset_name"], cfg["data"]["ucsf"]["lesion_labels"])
+    nn.install_trainer()
+    if not (Path(envs["nnUNet_preprocessed"]) / d["dataset_name"] / "nnUNetPlans.json").exists():
+        nn.run(nn.cmd_plan_preprocess(d["dataset_id"], d["configuration"], num_proc))
+    nn.write_splits(df, envs["nnUNet_preprocessed"], d["dataset_name"])
+
+
+def _trainer_env(cfg) -> dict:
+    d = cfg["detector"]
+    return {"TWINMET_EPOCHS": str(d["epochs"]), "TWINMET_ITERS": str(d["iters_per_epoch"]),
+            "TWINMET_SAVE_EVERY": str(d["save_every"])}
+
+
+def nnunet_train(cfg, fold: int, gpu: int | None = None) -> None:
+    envs = _nn_env(cfg)
+    d = cfg["detector"]
+    nn.install_trainer()
+    ck = nn.has_checkpoint(envs["nnUNet_results"], d["dataset_name"], fold, trainer=d["trainer"],
+                           configuration=d["configuration"])
+    extra = _trainer_env(cfg)
+    if gpu is not None:
+        extra["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    if ck == "checkpoint_final.pth":
+        print(f"fold {fold} already finished")
+        fd = nn.fold_dir(envs["nnUNet_results"], d["dataset_name"], fold, d["trainer"], configuration=d["configuration"])
+        if not list((fd / "validation").glob("*.npz")):
+            nn.run(nn.cmd_train(d["dataset_id"], fold, d["configuration"], d["trainer"]) + ["--val"], extra)
+        return
+    nn.run(nn.cmd_train(d["dataset_id"], fold, d["configuration"], d["trainer"], resume=ck is not None), extra)
+
+
+def nnunet_predict(cfg, which: str, checkpoint: str = "checkpoint_final.pth") -> Path:
+    """which in {val, test, beamster}. Ensemble of all OOF fold models."""
+    envs = _nn_env(cfg)
+    d = cfg["detector"]
+    raw = Path(envs["nnUNet_raw"]) / d["dataset_name"]
+    if which == "beamster":
+        bdf = pd.read_csv(_w(cfg, "manifests", "beamster_scans.csv"))
+        in_dir = nn.export_images(bdf, raw / "imagesTs_beamster")
+    else:
+        in_dir = raw / f"imagesTs_{which}"
+        if not in_dir.exists():
+            nn.export_dataset(load_split(cfg), envs["nnUNet_raw"], d["dataset_name"], cfg["data"]["ucsf"]["lesion_labels"])
+    out = _scratch(cfg, "pred", which)
+    nn.install_trainer()
+    nn.run(nn.cmd_predict(d["dataset_id"], in_dir, out, folds=range(cfg["split"]["oof_folds"]),
+                          configuration=d["configuration"], trainer=d["trainer"], checkpoint=checkpoint))
+    return out
+
+
+# ------------------------------------------------------------------ 3. candidates + cache
+def _prob_sources(cfg, source: str) -> tuple[pd.DataFrame, dict, object]:
+    d = cfg["detector"]
+    if source == "beamster":
+        df = pd.read_csv(_w(cfg, "manifests", "beamster_scans.csv"))
+        labels = cfg["data"]["beamster"]["lesion_labels"]
+        pdir = _scratch(cfg, "pred", "beamster")
+        return df, {r.scan_id: pdir / f"{nn.case_name(r.scan_id)}.npz" for r in df.itertuples()}, labels
+    df = load_split(cfg)
+    labels = cfg["data"]["ucsf"]["lesion_labels"]
+    if source == "oof":
+        df = df[df.split == "fit"]
+        res = cfg["paths"]["work_dir"] + "/nnUNet_results"
+        paths = {r.scan_id: nn.fold_dir(res, d["dataset_name"], int(r.fold), d["trainer"],
+                                        configuration=d["configuration"]) / "validation" / f"{nn.case_name(r.scan_id)}.npz"
+                 for r in df.itertuples()}
+    else:
+        df = df[df.split == source]
+        pdir = _scratch(cfg, "pred", source)
+        paths = {r.scan_id: pdir / f"{nn.case_name(r.scan_id)}.npz" for r in df.itertuples()}
+    return df, paths, labels
+
+
+def _process_one(args):
+    row, npz, cache_dir, cfg, labels = args
+    prob = nn.load_probability(npz)
+    return process_scan(row, prob, cache_dir, cfg, labels)
+
+
+def build_cache(cfg, source: str, workers: int = 3, delete_npz: bool = False) -> pd.DataFrame:
+    df, paths, labels = _prob_sources(cfg, source)
+    missing = [s for s, p in paths.items() if not Path(p).exists()]
+    if missing:
+        print(f"WARNING {len(missing)} probability maps missing, e.g. {missing[:3]}")
+    from types import SimpleNamespace  # itertuples() namedtuples are not picklable across processes
+    rows = [SimpleNamespace(**r._asdict()) for r in df.itertuples() if Path(paths[r.scan_id]).exists()]
+    cache_dir = _w(cfg, "cache", "x").parent
+    jobs = [(r, paths[r.scan_id], cache_dir, dict(cfg), labels) for r in rows]
+    all_c, all_l, geoms = [], [], []
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        for k, (c, l, g) in enumerate(ex.map(_process_one, jobs)):
+            all_c.append(c); all_l.append(l); geoms.append(g)
+            if delete_npz:
+                os.remove(paths[rows[k].scan_id])
+            if (k + 1) % 20 == 0:
+                print(f"{source}: {k + 1}/{len(jobs)} scans", flush=True)
+    cands = pd.concat(all_c, ignore_index=True)
+    les = pd.concat(all_l, ignore_index=True)
+    cands["source"] = source
+    cands.to_csv(_w(cfg, "candidates", f"{source}.csv"), index=False)
+    les.to_csv(_w(cfg, "candidates", f"{source}_lesions.csv"), index=False)
+    with open(_w(cfg, "candidates", f"{source}_geometry.pkl"), "wb") as f:
+        pickle.dump(geoms, f)
+    small = les.volume_mm3 < cfg["data"]["small_lesion_mm3"]
+    print(f"{source}: {len(cands)} candidates on {len(geoms)} scans ({len(cands) / max(len(geoms), 1):.1f}/scan); "
+          f"candidate recall all={les.covered.mean():.3f} small={les.loc[small, 'covered'].mean():.3f}")
+    print(cands.label.value_counts().to_dict())
+    return cands
+
+
+def load_candidates(cfg, source: str) -> tuple[pd.DataFrame, list]:
+    c = pd.read_csv(_w(cfg, "candidates", f"{source}.csv"))
+    with open(_w(cfg, "candidates", f"{source}_geometry.pkl"), "rb") as f:
+        g = pickle.load(f)
+    return c, g
+
+
+# ------------------------------------------------------------------ 4. pairs
+def mine_pairs(cfg, source: str = "oof", std: dict | None = None) -> pd.DataFrame:
+    cands, _ = load_candidates(cfg, source)
+    cc = f"C{cfg['contrast']['pairing_radius_mm']:g}"
+    std_path = _w(cfg, "pairs", "standardizer.json")
+    if std is None:
+        if source == "oof":
+            std = P.fit_standardizer(cands, cc)
+            json.dump(std, open(std_path, "w"), indent=2)
+        else:
+            std = json.load(open(std_path))  # frozen from fit
+    pr = P.mine_pairs(cands, std, cfg["pairs"]["caliper_sd"], cfg["pairs"]["match_detector_score"])
+    pr.to_csv(_w(cfg, "pairs", f"pairs_{source}.csv"), index=False)
+    if len(pr.dropna(subset=["matched_idx"])):
+        rep = P.balance_report(cands, pr, cc)
+        if source == "oof":
+            rep["appearance_only_acc"] = [baselines.appearance_only_pair_accuracy(cands, pr, s, cc, cands)
+                                          for s in rep.strategy]
+        rep.to_csv(_w(cfg, "pairs", f"balance_{source}.csv"), index=False)
+        print(rep.to_string(index=False))
+    return pr
+
+
+# ------------------------------------------------------------------ 5. scorers
+class ValEvaluator:
+    def __init__(self, cfg, table: pd.DataFrame, geoms: list):
+        self.table, self.geoms, self.cfg = table.reset_index(drop=True), geoms, cfg
+
+    def __call__(self, scores: np.ndarray) -> dict:
+        ft = froc.build_froc(with_scores(self.geoms, self.table, scores), self.cfg["data"]["small_lesion_mm3"])
+        return {"sens_small_1fp": ft.sens_at(1.0, "small")[0], "sens_all_1fp": ft.sens_at(1.0, "all")[0]}
+
+
+def with_scores(geoms: list, table: pd.DataFrame, scores) -> list:
+    """Replace each ScanEval's prediction scores; table rows must be candidates of these scans."""
+    t = table.assign(_s=np.asarray(scores, float))
+    by = {sid: g.sort_values("cand")._s.values for sid, g in t.groupby("scan_id")}
+    return [dataclasses.replace(g, pred_score=by.get(g.scan_id, np.zeros(0))) for g in geoms]
+
+
+def train_scorers(cfg, cells=None, lambdas=None, seeds=None) -> list[dict]:
+    from .scorer.train import train_cell
+
+    cells = cells or cfg["scorer"]["cells"]
+    lambdas = lambdas or [cfg["scorer"]["pair_lambda"]]
+    seeds = seeds or cfg["scorer"]["seeds"]
+    fit, _ = load_candidates(cfg, "oof")
+    pr = pd.read_csv(_w(cfg, "pairs", "pairs_oof.csv"))
+    val, vg = load_candidates(cfg, "val")
+    ve = ValEvaluator(cfg, val, vg)
+    cache_dir = _w(cfg, "cache", "x").parent
+    infos = []
+    for seed in seeds:
+        for lam in lambdas:
+            for cell in cells:
+                out = _w(cfg, "runs", "scorer", f"{cell}_lam{lam:g}_s{seed}", "x").parent
+                if (out / "info.json").exists():
+                    print(f"skip {out.name} (done)")
+                    infos.append(json.load(open(out / "info.json")))
+                    continue
+                infos.append(train_cell(cell, fit, pr, cfg, cache_dir, out, ve, lam, seed))
+    return infos
+
+
+# ------------------------------------------------------------------ 6. scoring + evaluation
+def score_split(cfg, source: str, runs: list[str] | None = None) -> pd.DataFrame:
+    """Scores of every method for all candidates of a split -> scores/<source>.csv."""
+    import torch
+
+    from .scorer.train import CELLS, load_model, predict
+
+    cands, _ = load_candidates(cfg, source)
+    out = cands[["scan_id", "patient_id", "cand", "label", "gt", "gt_volume_mm3", "volume_mm3", "max_prob"]].copy()
+    out["detector"] = cands.max_prob
+    fit, _ = load_candidates(cfg, "oof")
+    radii = cfg["contrast"]["radii_mm"]
+    clf = baselines.train_filter(fit, cfg["project"]["seed"], radii)
+    out["girish_filter"] = clf.predict_proba(baselines.feature_matrix(cands, radii))[:, 1]
+    run_root = _w(cfg, "runs", "scorer", "x").parent
+    runs = runs or sorted(p.name for p in run_root.glob("*") if (p / "best.pt").exists())
+    cache_dir = _w(cfg, "cache", "x").parent
+    for r in runs:
+        m, dev = load_model(run_root / r / "best.pt", cfg)
+        out[r] = predict(m, cands, cache_dir, cfg, CELLS[r.split("_")[0]][0], dev,
+                         num_workers=cfg["scorer"]["num_workers"])
+        del m; torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    out.to_csv(_w(cfg, "scores", f"{source}.csv"), index=False)
+    return out
+
+
+def method_columns(scores: pd.DataFrame) -> list[str]:
+    return [c for c in scores.columns if c == "detector" or c == "girish_filter" or c[:1] in "ABCD" and "_lam" in c]
+
+
+def evaluate(cfg, source: str, reference: str | None = None, val_source: str = "val",
+             n_boot: int | None = None) -> dict:
+    """FROC summary, locked-threshold operating points, bootstrap CIs and paired differences."""
+    e = cfg["eval"]
+    small = cfg["data"]["small_lesion_mm3"]
+    n_boot = n_boot or e["n_bootstrap"]
+    cands, geoms = load_candidates(cfg, source)
+    sc = pd.read_csv(_w(cfg, "scores", f"{source}.csv"))
+    methods = method_columns(sc)
+    vsc = pd.read_csv(_w(cfg, "scores", f"{val_source}.csv")) if val_source != source else sc
+    _, vgeoms = load_candidates(cfg, val_source)
+    tables, rows, lesion_tabs = {}, [], []
+    for m in methods:
+        ft = froc.build_froc(with_scores(geoms, sc, sc[m]), small, e.get("criterion", "iou0.10"))
+        tables[m] = ft
+        # operating threshold locked on validation (<= 1 FP/scan there)
+        vft = froc.build_froc(with_scores(vgeoms, vsc, vsc[m]), small)
+        thr = vft.sens_at(e["primary_fp"], "small")[2]
+        op = froc.operating_point(with_scores(geoms, sc, sc[m]), thr)
+        b = froc.bootstrap_sens(ft, e["primary_fp"], "small", n_boot)
+        row = {"method": m, "sens_small@1FP": b["point"], "ci_low": b["ci_low"], "ci_high": b["ci_high"]}
+        for k in e["fp_points"]:
+            row[f"small@{k:g}"] = ft.sens_at(k, "small")[0]
+            row[f"all@{k:g}"] = ft.sens_at(k, "all")[0]
+        row.update({f"locked_{k}": v for k, v in op.items()})
+        for crit in e["alt_criteria"]:
+            row[f"small@1FP_{crit}"] = froc.build_froc(with_scores(geoms, sc, sc[m]), small, crit).sens_at(1.0, "small")[0]
+        lt = froc.lesion_table(with_scores(geoms, sc, sc[m]), thr, small)
+        row["lesion_dice_mean"] = lt.dice.mean()
+        row["lesion_dice_small"] = lt.loc[lt.small, "dice"].mean()
+        lesion_tabs.append(lt.assign(method=m))
+        rows.append(row)
+    summ = pd.DataFrame(rows)
+    res_dir = _w(cfg, "results", source, "x").parent
+    summ.to_csv(res_dir / "summary.csv", index=False)
+    pd.concat(lesion_tabs).to_csv(res_dir / "lesions.csv", index=False)
+    with open(res_dir / "froc.pkl", "wb") as f:
+        pickle.dump(tables, f)
+    diffs = []
+    ref = reference or ("detector" if "detector" in tables else methods[0])
+    for m in methods:
+        if m != ref:
+            diffs.append({"a": m, "b": ref, **froc.bootstrap_diff(tables[m], tables[ref], 1.0, "small", n_boot)})
+    # 2x2 contrasts for each lambda/seed suffix
+    for suf in sorted({m.split("_", 1)[1] for m in methods if m[:1] in "ABCD" and "_" in m}):
+        cell = {c: f"{c}_{suf}" for c in "ABCD"}
+        if all(v in tables for v in cell.values()):
+            diffs.append({"a": cell["D"], "b": cell["C"], **froc.bootstrap_diff(tables[cell["D"]], tables[cell["C"]], 1.0, "small", n_boot)})
+            diffs.append({"a": cell["D"], "b": cell["B"], **froc.bootstrap_diff(tables[cell["D"]], tables[cell["B"]], 1.0, "small", n_boot)})
+            diffs.append({"a": f"({cell['D']}-{cell['C']})", "b": f"({cell['B']}-{cell['A']})",
+                          **interaction(tables, cell, n_boot)})
+    dd = pd.DataFrame(diffs)
+    dd.to_csv(res_dir / "paired_differences.csv", index=False)
+    print(summ.round(4).to_string(index=False))
+    print(dd.round(4).to_string(index=False))
+    return {"summary": summ, "differences": dd}
+
+
+def interaction(tables: dict, cell: dict, n_boot: int, fp=1.0, group="small", seed=0) -> dict:
+    A, B, C, D = (tables[cell[k]] for k in "ABCD")
+    W = froc._patient_weights(A.patient_ids, np.random.default_rng(seed), n_boot)
+    f = lambda w: (D.sens_at(fp, group, w)[0] - C.sens_at(fp, group, w)[0]) - (B.sens_at(fp, group, w)[0] - A.sens_at(fp, group, w)[0])  # noqa: E731
+    vals = np.array([f(w) for w in W])
+    pt = f(None)
+    return {"diff": pt, "ci_low": float(np.quantile(vals, .025)), "ci_high": float(np.quantile(vals, .975)),
+            "p_le_0": float((vals <= 0).mean())}
+
+
+def pair_accuracy(cfg, source: str) -> pd.DataFrame:
+    """Mechanism test: fraction of locked appearance-matched pairs (built on `source` with the frozen
+    fit rule) where the positive outranks its partner, per method."""
+    cands, _ = load_candidates(cfg, source)
+    pr = mine_pairs(cfg, source)
+    sc = pd.read_csv(_w(cfg, "scores", f"{source}.csv"))
+    p = pr.dropna(subset=["matched_idx"])
+    rows = []
+    for m in method_columns(sc):
+        s = sc[m].values
+        a, b = s[p.pos_idx.astype(int)], s[p.matched_idx.astype(int)]
+        rows.append({"method": m, "pair_accuracy": float((a > b).mean() + 0.5 * (a == b).mean()), "n_pairs": len(p),
+                     "positives_covered": len(p) / max(len(pr), 1)})
+    out = pd.DataFrame(rows)
+    out.to_csv(_w(cfg, "results", source, "pair_accuracy.csv"), index=False)
+    return out

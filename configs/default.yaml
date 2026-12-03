@@ -1,0 +1,108 @@
+# Default configuration for the small brain-metastasis project (CS406).
+# Paths are resolved by twinmet.env: "auto" picks Kaggle / Colab / local defaults.
+# Override any key on the CLI:  --set data.ucsf_root=/path/to/UCSF-BMSR
+
+project:
+  name: twinmet
+  seed: 2026
+
+paths:
+  # Root folder for everything the pipeline writes (manifests, nnU-Net folders, candidates, runs).
+  work_dir: auto           # Kaggle: /kaggle/working/twinmet_work ; Colab: /content/drive/MyDrive/twinmet_work
+  scratch_dir: auto        # big non-persistent disk for nnU-Net raw/preprocessed (Kaggle /tmp, Colab /content)
+  # Read-only inputs. On Kaggle these are attached datasets under /kaggle/input/<slug>.
+  ucsf_root: auto          # folder that contains UCSF-BMSR case folders (searched recursively)
+  beamster_root: auto      # folder that contains BEAMSTER (optional, external test)
+
+data:
+  # File-name patterns (glob, relative to a case folder). First match wins.
+  # Verify with `python -m twinmet.cli inventory` and adjust if the release differs.
+  ucsf:
+    # UCSF_BrainMetastases_v1.3: UCSF_BrainMetastases_TRAIN/<100101A>/<100101A>_{T1post,T1pre,FLAIR,
+    # subtraction,T2Synth,seg,BraTS-seg}.nii.gz. Native space, skull-stripped, spacing varies per scan.
+    t1post: ["*_T1post.nii.gz"]
+    # Original binary annotation (1 = enhancing metastasis). Do NOT use *_BraTS-seg (labels 1/2/3 with
+    # 2 = oedema, only 324 pre-operative cases, revised in 2023).
+    seg:    ["*_seg.nii.gz"]
+    lesion_labels: [1]
+    # v1.3 contains only TRAIN (461 scans / 314 patients); the 99-patient test has no public labels.
+    official_test_hint: null
+    # Patient ID = first 6 digits of the scan ID (100104A, 100104B -> patient 100104)
+    patient_id_regex: "^(\\d{6})"
+    patient_id_sep: null
+    metadata_xlsx: "TableS1_UCSF_BrainMetastases_SubjectInfo.xlsx"   # relative to ucsf_root
+  beamster:
+    t1post: ["*T1*post*.nii.gz", "*T1c*.nii.gz", "*t1c*.nii.gz", "*T1*.nii.gz"]
+    seg:    ["*GTV*.nii.gz", "*seg*.nii.gz", "*mask*.nii.gz", "*label*.nii.gz"]
+    lesion_labels: "nonzero"
+  small_lesion_mm3: 100.0      # primary endpoint: lesions < 100 mm^3
+  size_bins_mm3: [0, 10, 100, 1000, 1.0e9]
+
+split:
+  # Locked patient-level split (IDs only) committed to the repo; created once from the rules below
+  # (seed 2026) on 2026-12-03. Set to null to recompute.
+  locked_file: splits/ucsf_split.csv
+  # Used only if there is no official test with labels.
+  test_frac: 0.20
+  val_frac: 0.15
+  # Fit set is split into K folds (patient-level) for out-of-fold detector candidates.
+  oof_folds: 2
+  stratify_on: [lesion_burden_bin, has_small_lesion, prior_surgery]
+
+detector:
+  dataset_id: 501
+  dataset_name: Dataset501_UCSFBMSR_T1post
+  configuration: 3d_fullres
+  trainer: nnUNetTrainer_Short     # copied into nnunetv2 by `twinmet.detector.install_trainer`
+  epochs: 120
+  iters_per_epoch: 250
+  save_every: 5                    # checkpoint frequently: Kaggle sessions stop at 12 h
+  plans: nnUNetPlans
+
+candidates:
+  prob_threshold: 0.05             # low proposal threshold (tune on validation)
+  min_voxels: 2
+  peak_min_distance_mm: 4.0        # split a component into several candidates if peaks are this far apart
+  peak_min_prob: 0.10
+  # candidate <-> reference matching for training labels
+  pos_iou: 0.10
+  ambiguous_dilate_mm: 2.0         # unmatched candidates touching dilated GT are "ambiguous" -> excluded
+
+contrast:
+  radii_mm: [1.5, 3.0, 5.0]
+  pairing_radius_mm: 3.0           # fixed contrast used for appearance matching
+  mad_floor: 0.05
+  min_ring_voxels: 20
+
+pairs:
+  caliper_sd: 0.5                  # max standardized distance in (log-volume, contrast)
+  match_detector_score: false      # also balance on detector score (reported either way)
+
+scorer:
+  core_mm: 16
+  context_mm: 48
+  core_voxels: 32                  # core crop resampled to 32^3  (0.5 mm)
+  context_voxels: 32               # context crop resampled to 32^3 (1.5 mm)
+  channels: [image, cand_mask]     # optional: contrast_map
+  width: 24
+  dropout: 0.2
+  epochs: 40
+  batch_size: 64
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  pair_lambda: 1.0                 # pilot {0, 0.25, 1}
+  neg_per_scan: 30                 # random negatives per scan for the BCE pool (shared by all cells)
+  augment: geometric               # none | geometric | geometric_intensity
+  num_workers: 2
+  amp: true
+  val_every: 2
+  cells: [A, B, C, D]
+  seeds: [2026]                    # add 2 more seeds for baseline C and final D if GPU time allows
+
+eval:
+  match_iou: 0.10
+  alt_criteria: [iou0.25, center_in_mask]
+  fp_points: [0.5, 1.0, 2.0]
+  primary_fp: 1.0
+  n_bootstrap: 2000
+  connectivity: 26

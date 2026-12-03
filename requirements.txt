@@ -1,0 +1,15 @@
+# Kaggle/Colab already ship torch; install the package with:  pip install -e ".[detector,demo]"
+numpy
+scipy
+pandas
+scikit-learn
+scikit-image
+SimpleITK
+pyyaml
+tqdm
+matplotlib
+openpyxl
+torch
+nnunetv2>=2.5
+gradio>=4
+pytest
