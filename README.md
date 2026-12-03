@@ -44,9 +44,13 @@ src/twinmet/
   scorer/                      crop 2 mức, CNN 2 nhánh, loss BCE + λ·softplus(s⁻ − s⁺), 4 ô A–D
   baselines.py                 Girish-style filter; bộ phân loại chỉ nhìn ngoại hình để kiểm tra cân bằng cặp
   eval/matching.py, froc.py    ghép ổ Hungarian (IoU ≥ 0.1), FROC, sens@FP không ngoại suy, Dice, bootstrap
-  pipeline.py, cli.py          các stage, chạy được độc lập qua nhiều phiên
+  pipeline.py                  các stage riêng lẻ (inventory, split, nnU-Net, cache, pairs, scorer, eval)
+  experiment.py                điều phối: status(), run() bỏ qua bước đã xong, dừng trước hạn 12 h; profile_detector()
+  cli.py                       `twinmet <stage>`, gồm `status`, `profile`, `run`
+  notebook.py                  khôi phục output phiên Kaggle trước, thông tin GPU
   demo.py                      Analyzer (1 volume → kết quả) + giao diện Gradio
-notebooks/                     00 → 04 cho Kaggle/Colab (sinh từ make_notebooks.py), 99 = smoke test
+notebooks/twinmet_experiments.ipynb   notebook duy nhất: setup → smoke/profile/run → kết quả → demo
+splits/ucsf_split.csv          split đã khóa (chỉ ID, không có dữ liệu ảnh)
 tests/                         test evaluator + smoke test end-to-end trên dữ liệu giả lập
 ```
 
@@ -55,7 +59,7 @@ tests/                         test evaluator + smoke test end-to-end trên dữ
 ```bash
 git clone <REPO_URL> twinmet && cd twinmet
 pip install -e ".[detector,demo,dev]"
-pytest -q            # ~1-2 phút trên CPU, không cần dữ liệu thật
+pytest -q            # ~15-20 phút trên CPU, không cần dữ liệu thật
 ```
 
 ## 5. Dữ liệu
@@ -66,34 +70,53 @@ pytest -q            # ~1-2 phút trên CPU, không cần dữ liệu thật
 * **BEAMSTER** (figshare doi:10.6084/m9.figshare.29365844): ngoại kiểm, chỉ dùng sau khi khóa mô hình và ngưỡng.
 * Mẫu tên file được khai báo trong `configs/default.yaml → data.*` và cần kiểm tra bằng bước inventory.
 
-## 6. Thứ tự chạy (Kaggle: GPU T4×2, Internet ON; mỗi notebook chạy bằng *Save Version → Save & Run All*)
+## 6. Chạy thí nghiệm: một notebook `notebooks/twinmet_experiments.ipynb`
 
-| Notebook | Việc | Input cần attach | GPU / thời gian ước tính |
-|---|---|---|---|
-| `00_data_inventory_split` | Kiểm kê, **khóa split** theo bệnh nhân | UCSF (+BEAMSTER) | CPU, < 30 phút |
-| `01_detector_nnunet` | Preprocess + train fold 0, 1 song song; tự resume | UCSF + output 00 (+ output lần chạy 01 trước) | 2×T4, 1–2 phiên × ≤ 11 h |
-| `02_predict_candidates` | Ensemble predict val/test/BEAMSTER, cache ứng viên, recall tầng ứng viên | UCSF + output 01 | 1 GPU, 1–3 h |
-| `03_scorer_2x2` | Ghép cặp, pilot λ, train A–D, chấm điểm, đánh giá | output 02 | 1 GPU, 3–6 h |
-| `04_demo_gradio` | Demo upload → kết quả | output 03 | 1 GPU |
+Kaggle: GPU T4×2, Internet ON, attach UCSF (Private) (+BEAMSTER), chạy bằng *Save Version → Save & Run All*.
+Từ phiên thứ 2, attach thêm **output của version trước** của chính notebook này: ô setup chép lại `twinmet_work`
+và `run()` tiếp tục từ chỗ dừng. Colab: kết quả nằm trên Drive (`MyDrive/twinmet_work`), không cần attach.
+
+1. `MODE = "smoke"` một lần trên môi trường mới (CPU, ~15–20 phút).
+2. `MODE = "profile"`: 3 epoch nnU-Net mỗi fold → giây/epoch, ghi `logs/profile_detector.csv`; chỉnh
+   `detector.epochs` cho vừa ngân sách GPU.
+3. `MODE = "run"` và chạy lại notebook cho tới khi `experiment.status()` báo mọi bước `done`.
+
+Các bước của `run()` (mỗi bước bỏ qua nếu đã xong; detector tự lưu checkpoint và dừng ~1 h trước hạn phiên):
+
+| Bước | Việc | Tài nguyên |
+|---|---|---|
+| `inventory`, `split` | kiểm kê, nạp split đã khóa `splits/ucsf_split.csv` | CPU |
+| `detector` | preprocess + train fold 0/1 song song (1 fold/GPU), OOF validation | 2×T4, nhiều phiên |
+| `candidates` | ensemble predict val/test(/BEAMSTER), cache ứng viên OOF/val/test | 1 GPU |
+| `pairs` | ghép âm theo ngoại hình, hard negative, bảng cân bằng SMD | CPU |
+| `pilot` | ô D với λ ∈ {0, 0.25, 1}, khóa λ theo validation → `runs/scorer/chosen_lambda.json` | 1 GPU |
+| `cells` | 4 ô A–D tại λ đã chọn | 1 GPU |
+| `seeds` | (tùy chọn, `EXTRA_SEEDS=True`) thêm 2 seed cho C, D | 1 GPU |
+| `score`, `evaluate` | chấm điểm, FROC, bootstrap, tương tác, pair accuracy | CPU/GPU |
 
 Lệnh tương đương:
 
 ```bash
-twinmet inventory --which ucsf
-twinmet split
-twinmet nnunet-prepare
-twinmet nnunet-train --fold 0 --gpu 0      # và --fold 1 --gpu 1
-twinmet nnunet-predict --which val          # test, beamster
-twinmet cache --source oof                  # val, test, beamster
-twinmet pairs
-twinmet scorers --cells D --lambdas 0 0.25 1      # pilot λ trên validation
-twinmet scorers --cells A B C D --lambdas 1
-twinmet score --source val                  # test, beamster
-twinmet evaluate --source test
-twinmet pair-accuracy --source test
+twinmet status
+twinmet profile
+twinmet run --hours 11.3                    # --steps inventory split ; --extra-seeds
 ```
 
+Các stage riêng lẻ (`twinmet inventory`, `nnunet-train`, `scorers`, `evaluate`, ...) vẫn dùng được để gỡ lỗi.
 Ghi đè tham số: `--set scorer.epochs=20 detector.epochs=2`.
+
+### Danh sách thí nghiệm
+
+| ID | Thí nghiệm | Đọc ở đâu |
+|---|---|---|
+| E0 | Detector nnU-Net đơn lẻ (baseline) | `summary.csv` dòng `detector` |
+| E1 | Bộ lọc kiểu Girish (HistGradientBoosting) | dòng `girish_filter` |
+| E2 | Thiết kế 2×2 A–D, tương tác (D−C)−(B−A) | `paired_differences.csv` |
+| E3 | Pilot λ (validation) | `chosen_lambda.json` |
+| E4 | Cơ chế: pair accuracy, bộ phân loại chỉ ngoại hình, SMD | `pair_accuracy.csv`, `pairs/balance_*.csv` |
+| E5 | Độ ổn định: thêm seed cho C, D | phương pháp `C_lam<λ>_s1`, `_s2`, ... |
+| E6 | Tiêu chí khớp khác (IoU 0.25, center-in-mask), phân tầng kích thước / tiền sử phẫu thuật, ca lỗi | notebook mục 4 |
+| E7 | Ngoại kiểm BEAMSTER (nếu có dữ liệu) | `results/beamster/` |
 
 ## 7. Chống rò rỉ dữ liệu
 

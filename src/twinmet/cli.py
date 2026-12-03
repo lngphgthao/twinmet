@@ -1,6 +1,10 @@
 """Command line entry point:  python -m twinmet.cli <stage> [options] [--set key=value ...]
 
 Examples
+    python -m twinmet.cli status                 # what is done / left
+    python -m twinmet.cli profile                # seconds per nnU-Net epoch on this GPU
+    python -m twinmet.cli run --hours 11.3       # run every unfinished step (resumable)
+  single stages:
     python -m twinmet.cli inventory --which ucsf
     python -m twinmet.cli split
     python -m twinmet.cli nnunet-prepare
@@ -23,7 +27,8 @@ from .config import dump, load_config, work_path
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="twinmet")
     ap.add_argument("stage", choices=["inventory", "split", "nnunet-prepare", "nnunet-train", "nnunet-predict",
-                                      "cache", "pairs", "scorers", "score", "evaluate", "pair-accuracy", "show-config"])
+                                      "cache", "pairs", "scorers", "score", "evaluate", "pair-accuracy", "show-config",
+                                      "status", "profile", "run"])
     ap.add_argument("--config", default=None)
     ap.add_argument("--set", nargs="*", default=[], help="dotted overrides, e.g. scorer.epochs=10")
     ap.add_argument("--which", default="ucsf")
@@ -35,6 +40,9 @@ def main(argv=None):
     ap.add_argument("--lambdas", nargs="*", type=float, default=None)
     ap.add_argument("--seeds", nargs="*", type=int, default=None)
     ap.add_argument("--delete-npz", action="store_true")
+    ap.add_argument("--hours", type=float, default=None, help="run: session budget (default experiment.session_hours)")
+    ap.add_argument("--steps", nargs="*", default=None, help="run: subset of twinmet.experiment.STEPS")
+    ap.add_argument("--extra-seeds", action="store_true", help="run: also train the optional extra seeds")
     a = ap.parse_args(argv)
     cfg = load_config(a.config, a.set)
     dump(cfg, work_path(cfg, "config_used.yaml"))
@@ -62,6 +70,15 @@ def main(argv=None):
         pl.score_split(cfg, a.source)
     elif a.stage == "evaluate":
         pl.evaluate(cfg, a.source)
+    elif a.stage == "status":
+        from .experiment import status
+        print(status(cfg).to_string(index=False))
+    elif a.stage == "profile":
+        from .experiment import profile_detector
+        profile_detector(cfg)
+    elif a.stage == "run":
+        from .experiment import run
+        run(cfg, a.steps, a.hours, a.extra_seeds, a.workers)
     elif a.stage == "pair-accuracy":
         print(pl.pair_accuracy(cfg, a.source))
 

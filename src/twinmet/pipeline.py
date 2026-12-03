@@ -119,25 +119,51 @@ def nnunet_prepare(cfg, num_proc: int = 4) -> None:
 def _trainer_env(cfg) -> dict:
     d = cfg["detector"]
     return {"TWINMET_EPOCHS": str(d["epochs"]), "TWINMET_ITERS": str(d["iters_per_epoch"]),
-            "TWINMET_SAVE_EVERY": str(d["save_every"])}
+            "TWINMET_SAVE_EVERY": str(d["save_every"]), "TWINMET_TTA": "1" if d.get("tta") else "0"}
+
+
+def fold_status(cfg, fold: int) -> dict:
+    """{'state': 'new' | 'training' | 'needs_val' | 'done', 'epochs': int} for one detector fold."""
+    d = cfg["detector"]
+    res = str(Path(cfg["paths"]["work_dir"]) / "nnUNet_results")
+    kw = dict(trainer=d["trainer"], configuration=d["configuration"])
+    split = load_split(cfg)
+    n_val = int(((split.split == "fit") & (split.fold == fold)).sum())
+    fd = nn.fold_dir(res, d["dataset_name"], fold, **kw)
+    epochs = len(nn.epoch_seconds(fd)) if fd.exists() else 0
+    ck = nn.has_checkpoint(res, d["dataset_name"], fold, **kw)
+    if ck is None:
+        state = "new"
+    elif ck == "checkpoint_latest.pth":
+        state = "training"
+    else:
+        state = "done" if nn.oof_done(res, d["dataset_name"], fold, n_val, **kw) else "needs_val"
+    return {"fold": fold, "state": state, "epochs_logged": epochs, "n_oof_cases": n_val}
+
+
+def detector_command(cfg, fold: int, gpu: int | None = None) -> tuple[list[str], dict] | None:
+    """nnUNetv2_train command + environment that continues this fold, or None if it is done."""
+    _nn_env(cfg)
+    nn.install_trainer()
+    d = cfg["detector"]
+    st = fold_status(cfg, fold)["state"]
+    if st == "done":
+        return None
+    env_extra = _trainer_env(cfg)
+    if gpu is not None:
+        env_extra["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    cmd = nn.cmd_train(d["dataset_id"], fold, d["configuration"], d["trainer"], resume=st == "training")
+    if st == "needs_val":   # training finished but the session ended during the OOF validation
+        cmd = nn.cmd_train(d["dataset_id"], fold, d["configuration"], d["trainer"]) + ["--val"]
+    return cmd, env_extra
 
 
 def nnunet_train(cfg, fold: int, gpu: int | None = None) -> None:
-    envs = _nn_env(cfg)
-    d = cfg["detector"]
-    nn.install_trainer()
-    ck = nn.has_checkpoint(envs["nnUNet_results"], d["dataset_name"], fold, trainer=d["trainer"],
-                           configuration=d["configuration"])
-    extra = _trainer_env(cfg)
-    if gpu is not None:
-        extra["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    if ck == "checkpoint_final.pth":
+    c = detector_command(cfg, fold, gpu)
+    if c is None:
         print(f"fold {fold} already finished")
-        fd = nn.fold_dir(envs["nnUNet_results"], d["dataset_name"], fold, d["trainer"], configuration=d["configuration"])
-        if not list((fd / "validation").glob("*.npz")):
-            nn.run(nn.cmd_train(d["dataset_id"], fold, d["configuration"], d["trainer"]) + ["--val"], extra)
         return
-    nn.run(nn.cmd_train(d["dataset_id"], fold, d["configuration"], d["trainer"], resume=ck is not None), extra)
+    nn.run(*c)
 
 
 def nnunet_predict(cfg, which: str, checkpoint: str = "checkpoint_final.pth") -> Path:
@@ -155,7 +181,8 @@ def nnunet_predict(cfg, which: str, checkpoint: str = "checkpoint_final.pth") ->
     out = _scratch(cfg, "pred", which)
     nn.install_trainer()
     nn.run(nn.cmd_predict(d["dataset_id"], in_dir, out, folds=range(cfg["split"]["oof_folds"]),
-                          configuration=d["configuration"], trainer=d["trainer"], checkpoint=checkpoint))
+                          configuration=d["configuration"], trainer=d["trainer"], checkpoint=checkpoint,
+                          tta=d.get("tta", False)))
     return out
 
 
@@ -266,7 +293,13 @@ def with_scores(geoms: list, table: pd.DataFrame, scores) -> list:
     return [dataclasses.replace(g, pred_score=by.get(g.scan_id, np.zeros(0))) for g in geoms]
 
 
-def train_scorers(cfg, cells=None, lambdas=None, seeds=None) -> list[dict]:
+def run_name(cell: str, lam: float, seed: int) -> str:
+    return f"{cell}_lam{lam:g}_s{seed}"
+
+
+def train_scorers(cfg, cells=None, lambdas=None, seeds=None, deadline: float | None = None) -> list[dict]:
+    """Train every (seed, lambda, cell) run that has no info.json yet. Returns infos of finished runs;
+    stops early (leaving resumable checkpoints) when the deadline is crossed."""
     from .scorer.train import train_cell
 
     cells = cells or cfg["scorer"]["cells"]
@@ -281,12 +314,15 @@ def train_scorers(cfg, cells=None, lambdas=None, seeds=None) -> list[dict]:
     for seed in seeds:
         for lam in lambdas:
             for cell in cells:
-                out = _w(cfg, "runs", "scorer", f"{cell}_lam{lam:g}_s{seed}", "x").parent
+                out = _w(cfg, "runs", "scorer", run_name(cell, lam, seed), "x").parent
                 if (out / "info.json").exists():
                     print(f"skip {out.name} (done)")
                     infos.append(json.load(open(out / "info.json")))
                     continue
-                infos.append(train_cell(cell, fit, pr, cfg, cache_dir, out, ve, lam, seed))
+                info = train_cell(cell, fit, pr, cfg, cache_dir, out, ve, lam, seed, deadline=deadline)
+                if info is None:
+                    return infos
+                infos.append(info)
     return infos
 
 

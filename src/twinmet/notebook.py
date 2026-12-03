@@ -1,4 +1,4 @@
-"""Helpers for running stages across several Kaggle / Colab sessions.
+"""Session helpers for Kaggle / Colab (background training lives in twinmet.experiment).
 
 Kaggle: /kaggle/working is only kept when the notebook is run with "Save Version -> Save & Run All".
 To continue in a new session, attach the previous version's output as an input dataset and call
@@ -11,8 +11,6 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import sys
-import time
 from pathlib import Path
 
 
@@ -36,41 +34,6 @@ def restore_work_dir(cfg, input_root: str = "/kaggle/input", skip=("nnUNet_raw",
         restored.append(str(src))
     print("restored from:", restored or "nothing")
     return restored
-
-
-def launch(args: list[str], log: str | Path, env_extra: dict | None = None) -> subprocess.Popen:
-    """Start `python -m twinmet.cli ...` in the background, logging to a file."""
-    Path(log).parent.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, **(env_extra or {}))
-    f = open(log, "a")
-    # own process group so that stopping also stops the nnUNetv2_train grandchild
-    return subprocess.Popen([sys.executable, "-m", "twinmet.cli", *args], stdout=f, stderr=subprocess.STDOUT,
-                            env=env, start_new_session=True)
-
-
-def _stop(p: subprocess.Popen) -> None:
-    import signal
-    try:
-        os.killpg(p.pid, signal.SIGTERM)
-    except (AttributeError, ProcessLookupError, PermissionError):
-        p.terminate()
-
-
-def wait(procs: list[subprocess.Popen], logs: list[str | Path], every: int = 300, max_hours: float = 11.3) -> None:
-    """Block (printing log tails) until all processes end or the time budget is reached.
-    Kaggle kills a session at 12 h; stopping at ~11.3 h leaves time for the output to be saved."""
-    t0 = time.time()
-    while any(p.poll() is None for p in procs):
-        if time.time() - t0 > max_hours * 3600:
-            print("time budget reached -> stopping (resume next session with the same cell)")
-            for p in procs:
-                _stop(p)
-            break
-        time.sleep(every)
-        for lg in logs:
-            lines = Path(lg).read_text(errors="ignore").splitlines()[-3:]
-            print(f"--- {Path(lg).name}:", *lines, sep="\n")
-    print("exit codes:", [p.poll() for p in procs])
 
 
 def gpu_info() -> str:

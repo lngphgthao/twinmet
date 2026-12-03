@@ -56,8 +56,9 @@ detector:
   trainer: nnUNetTrainer_Short     # copied into nnunetv2 by `twinmet.detector.install_trainer`
   epochs: 120
   iters_per_epoch: 250
-  save_every: 5                    # checkpoint frequently: Kaggle sessions stop at 12 h
+  save_every: 5                    # extra safety; the trainer also saves + exits cleanly at the session deadline
   plans: nnUNetPlans
+  tta: false                       # mirroring TTA for OOF validation and prediction (~8x slower when true)
 
 candidates:
   prob_threshold: 0.05             # low proposal threshold (tune on validation)
@@ -90,14 +91,21 @@ scorer:
   batch_size: 64
   lr: 3.0e-4
   weight_decay: 1.0e-4
-  pair_lambda: 1.0                 # pilot {0, 0.25, 1}
+  pair_lambda: 1.0                 # used by the `scorers` CLI stage; the experiment runner picks it from the pilot
+  pilot_lambdas: [0.0, 0.25, 1.0]  # E3: cell D at each lambda, chosen on validation (sens <100 mm3 @1 FP/scan)
   neg_per_scan: 30                 # random negatives per scan for the BCE pool (shared by all cells)
   augment: geometric               # none | geometric | geometric_intensity
   num_workers: 2
   amp: true
   val_every: 2
   cells: [A, B, C, D]
-  seeds: [2026]                    # add 2 more seeds for baseline C and final D if GPU time allows
+  seeds: [2026]
+  extra_seeds: [1, 2]              # E5 (optional): repeat these cells with more seeds
+  extra_seed_cells: [C, D]
+
+experiment:
+  session_hours: 11.3              # Kaggle stops a session at 12 h; leave time for the output to be saved
+  sources: [val, test]             # + beamster automatically when paths.beamster_root is set
 
 eval:
   match_iou: 0.10

@@ -78,8 +78,10 @@ def predict(model, table: pd.DataFrame, cache_dir, cfg, fov: str, device, batch_
 
 def train_cell(cell: str, cands_fit: pd.DataFrame, pairs: pd.DataFrame, cfg, cache_dir, out_dir,
                val_eval=None, pair_lambda: float | None = None, seed: int | None = None,
-               device: str | None = None) -> dict:
-    """val_eval: callable(scores: np.ndarray) -> dict with key 'sens_small_1fp' (model selection)."""
+               device: str | None = None, deadline: float | None = None) -> dict | None:
+    """val_eval: callable(scores: np.ndarray) -> dict with key 'sens_small_1fp' (model selection).
+    deadline: unix time; training stops between epochs once it is crossed and returns None
+    (checkpoint_latest.pt is kept, the next call resumes)."""
     s = cfg["scorer"]
     fov, partner = CELLS[cell]
     lam = s["pair_lambda"] if pair_lambda is None else pair_lambda
@@ -115,6 +117,9 @@ def train_cell(cell: str, cands_fit: pd.DataFrame, pairs: pd.DataFrame, cfg, cac
         print(f"[{cell}] resumed at epoch {start_ep}")
 
     for ep in range(start_ep, s["epochs"]):
+        if deadline is not None and time.time() > deadline:
+            print(f"[{cell}] time budget reached before epoch {ep}; resume next session")
+            return None
         model.train()
         t0, tot_bce, tot_pair = time.time(), 0.0, 0.0
         for step, (core, ctx, y, _) in enumerate(pool_dl):
@@ -140,8 +145,10 @@ def train_cell(cell: str, cands_fit: pd.DataFrame, pairs: pd.DataFrame, cfg, cac
                            out_dir / "best.pt")
         log.append(rec)
         print(f"[{cell}] " + " ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in rec.items()), flush=True)
+        tmp = ckpt_latest.with_suffix(".tmp")   # atomic: a killed session never leaves a broken checkpoint
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
-                    "epoch": ep, "best": best, "log": log}, ckpt_latest)
+                    "epoch": ep, "best": best, "log": log}, tmp)
+        tmp.replace(ckpt_latest)
     if not (out_dir / "best.pt").exists():
         torch.save({"model": model.state_dict(), "epoch": s["epochs"] - 1, "cell": cell, "lambda": lam, "seed": seed},
                    out_dir / "best.pt")

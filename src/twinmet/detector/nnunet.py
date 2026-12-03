@@ -115,10 +115,26 @@ def cmd_train(dataset_id: int, fold: int, configuration="3d_fullres", trainer="n
 
 
 def cmd_predict(dataset_id: int, in_dir, out_dir, folds=(0, 1), configuration="3d_fullres",
-                trainer="nnUNetTrainer_Short", checkpoint="checkpoint_final.pth") -> list[str]:
-    return ["nnUNetv2_predict", "-i", str(in_dir), "-o", str(out_dir), "-d", str(dataset_id),
-            "-c", configuration, "-tr", trainer, "-f", *map(str, folds), "-chk", checkpoint,
-            "--save_probabilities"]
+                trainer="nnUNetTrainer_Short", checkpoint="checkpoint_final.pth", tta: bool = False) -> list[str]:
+    c = ["nnUNetv2_predict", "-i", str(in_dir), "-o", str(out_dir), "-d", str(dataset_id),
+         "-c", configuration, "-tr", trainer, "-f", *map(str, folds), "-chk", checkpoint,
+         "--save_probabilities"]
+    return c + ([] if tta else ["--disable_tta"])
+
+
+def oof_done(results_dir, dataset_name, fold, n_val_cases: int, **kw) -> bool:
+    """Fold finished training AND wrote its out-of-fold probability maps."""
+    d = fold_dir(results_dir, dataset_name, fold, **kw)
+    return (d / "checkpoint_final.pth").exists() and len(list((d / "validation").glob("*.npz"))) >= n_val_cases
+
+
+def epoch_seconds(log_dir) -> list[float]:
+    """Epoch durations parsed from nnU-Net training logs ('Epoch time: 123.4 s')."""
+    import re
+    out = []
+    for f in sorted(Path(log_dir).glob("training_log_*.txt")):
+        out += [float(m) for m in re.findall(r"Epoch time: ([\d.]+) s", f.read_text(errors="ignore"))]
+    return out
 
 
 def run(cmd: list[str], env_extra: dict | None = None) -> None:
