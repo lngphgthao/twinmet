@@ -8,6 +8,7 @@ Design (proposal §4.1, reduced for a 1-month free-GPU budget):
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import shutil
@@ -38,6 +39,10 @@ def install_trainer() -> Path:
 
 def _link_or_copy(src: str, dst: Path) -> None:
     if dst.exists() or dst.is_symlink():
+        return
+    if str(dst).endswith(".gz") and not str(src).endswith(".gz"):   # plain .nii (e.g. Kaggle un-gzipped it)
+        with open(src, "rb") as fi, gzip.open(dst, "wb", compresslevel=1) as fo:
+            shutil.copyfileobj(fi, fo)
         return
     try:
         os.symlink(os.path.abspath(src), dst)

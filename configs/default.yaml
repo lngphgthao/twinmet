@@ -20,10 +20,10 @@ data:
   ucsf:
     # UCSF_BrainMetastases_v1.3: UCSF_BrainMetastases_TRAIN/<100101A>/<100101A>_{T1post,T1pre,FLAIR,
     # subtraction,T2Synth,seg,BraTS-seg}.nii.gz. Native space, skull-stripped, spacing varies per scan.
-    t1post: ["*_T1post.nii.gz"]
+    t1post: ["*_T1post.nii.gz", "*_T1post.nii"]   # Kaggle may un-gzip uploads
     # Original binary annotation (1 = enhancing metastasis). Do NOT use *_BraTS-seg (labels 1/2/3 with
     # 2 = oedema, only 324 pre-operative cases, revised in 2023).
-    seg:    ["*_seg.nii.gz"]
+    seg:    ["*_seg.nii.gz", "*_seg.nii"]
     lesion_labels: [1]
     # v1.3 contains only TRAIN (461 scans / 314 patients); the 99-patient test has no public labels.
     official_test_hint: null
