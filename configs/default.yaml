@@ -32,9 +32,11 @@ data:
     patient_id_sep: null
     metadata_xlsx: "TableS1_UCSF_BrainMetastases_SubjectInfo.xlsx"   # relative to ucsf_root
   beamster:
-    t1post: ["*T1*post*.nii.gz", "*T1c*.nii.gz", "*t1c*.nii.gz", "*T1*.nii.gz"]
-    seg:    ["*GTV*.nii.gz", "*seg*.nii.gz", "*mask*.nii.gz", "*label*.nii.gz"]
+    # HF MedOtter/BEAMSTER: dataset/Dataset_{A,B}/Dataset_A_001.nii.gz (T1-post) + Dataset_A_001_segm.nii.gz
+    t1post: ["Dataset_*_[0-9][0-9][0-9].nii.gz"]
+    seg:    ["*_segm.nii.gz"]
     lesion_labels: "nonzero"
+    patient_id_regex: "^(.*)$"     # one scan per patient
   small_lesion_mm3: 100.0      # primary endpoint: lesions < 100 mm^3
   size_bins_mm3: [0, 10, 100, 1000, 1.0e9]
 

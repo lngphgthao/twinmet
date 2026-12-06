@@ -68,7 +68,7 @@ def run_inventory(cfg, which: str = "ucsf", workers: int = 4) -> tuple[pd.DataFr
             print(f"lesion count vs subject table: equal in {(diff == 0).mean():.1%} scans, "
                   f"|diff|>2 in {int((diff > 2).sum())} (26-connected components vs. annotated metastases)")
     if which == "beamster":  # keep the A/B cohort if it is encoded in the path
-        scans["cohort"] = scans.t1post.str.extract(r"[/\\](A|B)[/\\_]", expand=False).fillna("?")
+        scans["cohort"] = scans.t1post.str.extract(r"Dataset_(A|B)", expand=False).fillna("?")
     scans.to_csv(_w(cfg, "manifests", f"{which}_scans.csv"), index=False)
     les.to_csv(_w(cfg, "manifests", f"{which}_lesions.csv"), index=False)
     print(inv.summarize(scans, les, cfg["data"]["small_lesion_mm3"]))

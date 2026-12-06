@@ -66,7 +66,7 @@ pytest -q            # ~15-20 phút trên CPU, không cần dữ liệu thật
 
 * **UCSF-BMSR** (Rudie et al., 2024, doi:10.1148/ryai.230126): giấy phép không cho chia sẻ công khai.
   Kaggle: *Datasets → New dataset → upload thư mục UCSF-BMSR → visibility **Private***; đặt tên có chữ `ucsf` hoặc
-  `bmsr` để code tự tìm (hoặc set `paths.ucsf_root`). Colab: copy lên Google Drive, `MyDrive/<tên có ucsf>/`.
+  notebook dùng cố định `/kaggle/input/datasets/lngphthao/ucsf-bmsr-v13` (biến `UCSF_ROOT` ở ô setup).
 * **BEAMSTER** (figshare doi:10.6084/m9.figshare.29365844): ngoại kiểm, chỉ dùng sau khi khóa mô hình và ngưỡng.
 * Mẫu tên file được khai báo trong `configs/default.yaml → data.*` và cần kiểm tra bằng bước inventory.
 
@@ -74,7 +74,7 @@ pytest -q            # ~15-20 phút trên CPU, không cần dữ liệu thật
 
 Kaggle: GPU T4×2, Internet ON, attach UCSF (Private) (+BEAMSTER), chạy bằng *Save Version → Save & Run All*.
 Từ phiên thứ 2, attach thêm **output của version trước** của chính notebook này: ô setup chép lại `twinmet_work`
-và `run()` tiếp tục từ chỗ dừng. Colab: kết quả nằm trên Drive (`MyDrive/twinmet_work`), không cần attach.
+và `run()` tiếp tục từ chỗ dừng. BEAMSTER tải từ Hugging Face trong ô setup (`BEAMSTER_HF_REPO`).
 
 1. `MODE = "smoke"` một lần trên môi trường mới (CPU, ~15–20 phút).
 2. `MODE = "profile"`: 3 epoch nnU-Net mỗi fold → giây/epoch, ghi `logs/profile_detector.csv`; chỉnh
