@@ -197,6 +197,7 @@ def _run_folds(cfg, folds: list[int], deadline: float, extra_env: dict | None = 
 def profile_detector(cfg, epochs: int = 3) -> pd.DataFrame:
     """Train every fold for `epochs` epochs (in parallel on all GPUs, as in the real run) into a
     throw-away results folder and report seconds per epoch -> estimated hours for the full run."""
+    run(cfg, steps=["inventory", "split"])          # nnU-Net export needs manifests/split.csv
     pl.nnunet_prepare(cfg, num_proc=os.cpu_count() or 4)
     prof = Path(cfg["paths"]["scratch_dir"]) / "profile_results"
     folds = list(range(cfg["split"]["oof_folds"]))
