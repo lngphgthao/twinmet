@@ -77,17 +77,20 @@ Từ phiên thứ 2, attach thêm **output của version trước** của chính
 và `run()` tiếp tục từ chỗ dừng. BEAMSTER tải từ Hugging Face trong ô setup (`BEAMSTER_HF_REPO`).
 
 1. `MODE = "smoke"` một lần trên môi trường mới (CPU, ~15–20 phút).
-2. `MODE = "profile"`: 3 epoch nnU-Net mỗi fold → giây/epoch, ghi `logs/profile_detector.csv`; chỉnh
-   `detector.epochs` cho vừa ngân sách GPU.
+2. `MODE = "profile"` (~1 h): 3 epoch nnU-Net mỗi fold, 2 fold song song với `n_proc_DA` ∈ {1, 2, 3} và 1 fold
+   chạy một mình → giây/epoch, % GPU, kiểm tra nghẽn CPU (Kaggle T4×2 chỉ có 4 vCPU), ghi `logs/profile_detector.csv`
+   và gợi ý `N_PROC_DA`; chỉnh `detector.epochs` cho vừa ngân sách GPU.
 3. `MODE = "run"` và chạy lại notebook cho tới khi `experiment.status()` báo mọi bước `done`.
 
-Các bước của `run()` (mỗi bước bỏ qua nếu đã xong; detector tự lưu checkpoint và dừng ~1 h trước hạn phiên):
+Các bước của `run()` (mỗi bước bỏ qua nếu đã xong). Detector tự lưu checkpoint và dừng ~15 phút trước hạn phiên;
+chỉ chừa 1 h khi fold sẽ train xong trong phiên đó (để chạy OOF validation), ước lượng từ giây/epoch.
+`run()` ghi % dùng GPU/CPU mỗi 30 s vào `logs/gpu_util.csv`; xem tổng hợp theo bước bằng `experiment.gpu_report(cfg)`.
 
 | Bước | Việc | Tài nguyên |
 |---|---|---|
 | `inventory`, `split` | kiểm kê, nạp split đã khóa `splits/ucsf_split.csv` | CPU |
 | `detector` | preprocess + train fold 0/1 song song (1 fold/GPU), OOF validation | 2×T4, nhiều phiên |
-| `candidates` | ensemble predict val/test(/BEAMSTER), cache ứng viên OOF/val/test | 1 GPU |
+| `candidates` | ensemble predict val/test(/BEAMSTER) chia đôi cho 2 GPU (`-num_parts`); cache ứng viên trên CPU chạy chồng với predict nguồn kế tiếp | 2×T4 + CPU |
 | `pairs` | ghép âm theo ngoại hình, hard negative, bảng cân bằng SMD | CPU |
 | `pilot` | ô D với λ ∈ {0, 0.25, 1}, khóa λ theo validation → `runs/scorer/chosen_lambda.json` | 1 GPU |
 | `cells` | 4 ô A–D tại λ đã chọn | 1 GPU |

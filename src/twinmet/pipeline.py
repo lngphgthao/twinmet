@@ -166,8 +166,62 @@ def nnunet_train(cfg, fold: int, gpu: int | None = None) -> None:
     nn.run(*c)
 
 
-def nnunet_predict(cfg, which: str, checkpoint: str = "checkpoint_final.pth") -> Path:
-    """which in {val, test, beamster}. Ensemble of all OOF fold models."""
+def _n_gpus() -> int:
+    try:
+        import torch
+        return torch.cuda.device_count()
+    except ImportError:
+        return 0
+
+
+class BackgroundJob:
+    """A group of background processes (e.g. one nnUNetv2_predict per GPU)."""
+
+    def __init__(self, procs: list, logs: list[Path], expected: list[Path] | None = None):
+        self.procs, self.logs, self.expected = procs, logs, expected or []
+
+    def wait(self, deadline: float | None = None, every: int = 30) -> bool:
+        """Block until every process ends. Returns True when all succeeded and every expected
+        output exists; False when stopped at the deadline (the next session continues)."""
+        import signal
+        import time
+        while any(p.poll() is None for p in self.procs):
+            if deadline is not None and time.time() > deadline:
+                print("session budget reached -> stopping", [lg.name for lg in self.logs])
+                for p in self.procs:
+                    try:
+                        os.killpg(p.pid, signal.SIGTERM)
+                    except (AttributeError, ProcessLookupError, PermissionError):
+                        p.terminate()
+                for p in self.procs:
+                    p.wait()
+                return False
+            time.sleep(every if deadline is None else max(1, min(every, deadline - time.time())))
+        bad = [lg for p, lg in zip(self.procs, self.logs) if p.returncode != 0]
+        if bad:
+            tail = "\n".join(Path(bad[0]).read_text(errors="ignore").splitlines()[-30:])
+            raise RuntimeError(f"background job failed, see {bad}\n{tail}")
+        missing = [p for p in self.expected if not Path(p).exists()]
+        if missing:
+            raise RuntimeError(f"{len(missing)} expected outputs missing, e.g. {missing[:3]}")
+        return True
+
+
+def _popen(cmd: list[str], log: Path, env_extra: dict):
+    import subprocess
+    log.parent.mkdir(parents=True, exist_ok=True)
+    print("$", " ".join(cmd), f"> {log}", flush=True)
+    return subprocess.Popen(cmd, stdout=open(log, "a"), stderr=subprocess.STDOUT,
+                            env=dict(os.environ, **env_extra), start_new_session=True)
+
+
+def nnunet_predict(cfg, which: str, checkpoint: str = "checkpoint_final.pth", wait: bool = True,
+                   n_gpus: int | None = None):
+    """which in {val, test, beamster}. Ensemble of all OOF fold models.
+
+    The input folder is split across all visible GPUs (nnU-Net -num_parts/-part_id, one process
+    per GPU). wait=False returns a BackgroundJob so the caller can do CPU work meanwhile
+    (call .wait() before reading the probability maps); wait=True returns the output folder."""
     envs = _nn_env(cfg)
     d = cfg["detector"]
     raw = Path(envs["nnUNet_raw"]) / d["dataset_name"]
@@ -180,9 +234,24 @@ def nnunet_predict(cfg, which: str, checkpoint: str = "checkpoint_final.pth") ->
             nn.export_dataset(load_split(cfg), envs["nnUNet_raw"], d["dataset_name"], cfg["data"]["ucsf"]["lesion_labels"])
     out = _scratch(cfg, "pred", which)
     nn.install_trainer()
-    nn.run(nn.cmd_predict(d["dataset_id"], in_dir, out, folds=range(cfg["split"]["oof_folds"]),
-                          configuration=d["configuration"], trainer=d["trainer"], checkpoint=checkpoint,
-                          tta=d.get("tta", False)))
+    n = max(1, _n_gpus() if n_gpus is None else n_gpus)
+    cpus = os.cpu_count() or 4
+    # each part: npp preprocessing + nps export workers (+ its main process) share the CPUs
+    npp = d.get("predict_npp") or 1
+    nps = d.get("predict_nps") or max(1, cpus // n - npp)
+    expected = [out / f"{p.name[:-len('_0000.nii.gz')]}.npz" for p in sorted(in_dir.glob("*_0000.nii.gz"))]
+    procs, logs = [], []
+    for g in range(n):
+        cmd = nn.cmd_predict(d["dataset_id"], in_dir, out, folds=range(cfg["split"]["oof_folds"]),
+                             configuration=d["configuration"], trainer=d["trainer"], checkpoint=checkpoint,
+                             tta=d.get("tta", False), num_parts=n, part_id=g, npp=npp, nps=nps)
+        env = {"CUDA_VISIBLE_DEVICES": str(g)} if _n_gpus() > 0 else {}
+        log = _w(cfg, "logs", f"predict_{which}_part{g}.log")
+        procs.append(_popen(cmd, log, env)); logs.append(log)
+    job = BackgroundJob(procs, logs, expected)
+    if not wait:
+        return job
+    job.wait()
     return out
 
 

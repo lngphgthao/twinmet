@@ -61,6 +61,10 @@ detector:
   save_every: 5                    # extra safety; the trainer also saves + exits cleanly at the session deadline
   plans: nnUNetPlans
   tta: false                       # mirroring TTA for OOF validation and prediction (~8x slower when true)
+  n_proc_da: null                  # nnU-Net augmentation workers per fold; null = CPUs/parallel folds - 1
+                                   # (=1 on Kaggle's 4 vCPU). Set it from `MODE = "profile"` (logs/profile_detector.csv)
+  predict_npp: null                # nnUNetv2_predict preprocessing workers per GPU part (null = 1)
+  predict_nps: null                # nnUNetv2_predict export workers per GPU part (null = CPUs/GPUs - npp)
 
 candidates:
   prob_threshold: 0.05             # low proposal threshold (tune on validation)

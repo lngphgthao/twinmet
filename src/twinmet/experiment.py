@@ -1,7 +1,9 @@
 """One-call experiment runner for the single notebook (and `twinmet run`).
 
     status(cfg)          -> table of every step: done / what is left
-    profile_detector(cfg)-> seconds per nnU-Net epoch on this machine -> GPU-hour estimate
+    profile_detector(cfg)-> seconds per nnU-Net epoch for several n_proc_DA settings (+ solo fold)
+                            -> GPU-hour estimate, CPU-bound check, suggested detector.n_proc_da
+    gpu_report(cfg)      -> mean GPU / CPU utilisation per step (from logs/gpu_util.csv, written by run)
     run(cfg)             -> executes the steps that are not done yet, in order, until the session
                             budget (experiment.session_hours) is used up; re-running the same notebook
                             in the next session continues where it stopped.
@@ -99,6 +101,86 @@ def _eval_stale(cfg, src) -> bool:
     return not summ.exists() or _mtime(summ) < ref
 
 
+# ------------------------------------------------------------------ resource monitor
+class GpuMonitor:
+    """Background thread that appends one row per GPU every `every` s to logs/gpu_util.csv:
+    time, tag (current step), gpu, util_pct, mem_mib, cpu_pct (whole machine).
+    Used to check whether both T4s are busy and whether the CPUs are the bottleneck."""
+
+    COLS = ["time", "tag", "gpu", "util_pct", "mem_mib", "cpu_pct"]
+
+    def __init__(self, path: Path, every: int = 30, tag: str = ""):
+        import threading
+        self.path, self.every, self.tag = Path(path), every, tag
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self.rows: list[dict] = []
+
+    @staticmethod
+    def _cpu_pct() -> float:
+        try:
+            import psutil
+            return float(psutil.cpu_percent(interval=None))
+        except ImportError:
+            return 100.0 * os.getloadavg()[0] / (os.cpu_count() or 1)
+
+    def sample(self) -> list[dict]:
+        try:
+            out = subprocess.run(["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used",
+                                  "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return []
+        now, cpu = time.time(), self._cpu_pct()
+        rows = []
+        for line in out.strip().splitlines():
+            try:
+                g, u, m = (float(x) for x in line.split(","))
+            except ValueError:
+                continue
+            rows.append({"time": now, "tag": self.tag, "gpu": int(g), "util_pct": u, "mem_mib": m, "cpu_pct": cpu})
+        return rows
+
+    def _loop(self):
+        self._cpu_pct()                      # first psutil call only primes the counter
+        while not self._stop.wait(self.every):
+            rows = self.sample()
+            if not rows:
+                continue
+            self.rows += rows
+            new = not self.path.exists()
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame(rows, columns=self.COLS).to_csv(self.path, mode="a", header=new, index=False)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=5)
+
+    def mean_util(self, t0: float = 0.0, t1: float = float("inf")) -> dict[int, float]:
+        r = pd.DataFrame(self.rows, columns=self.COLS)
+        r = r[(r.time >= t0) & (r.time <= t1)]
+        return r.groupby("gpu").util_pct.mean().to_dict() if len(r) else {}
+
+
+def gpu_report(cfg) -> pd.DataFrame:
+    """Mean GPU / CPU utilisation per step and GPU over all logged sessions (logs/gpu_util.csv)."""
+    p = _w(cfg, "logs", "gpu_util.csv")
+    if not p.exists():
+        print("no logs/gpu_util.csv yet")
+        return pd.DataFrame()
+    r = pd.read_csv(p)
+    out = (r.groupby(["tag", "gpu"])
+           .agg(samples=("util_pct", "size"), util_pct=("util_pct", "mean"),
+                busy_frac=("util_pct", lambda u: (u >= 50).mean()),
+                max_mem_gib=("mem_mib", lambda m: m.max() / 1024), cpu_pct=("cpu_pct", "mean"))
+           .reset_index())
+    out["hours"] = out.samples * 30 / 3600           # monitor samples every 30 s
+    return out.drop(columns="samples").round(3)
+
+
 # ------------------------------------------------------------------ status
 def status(cfg) -> pd.DataFrame:
     rows = []
@@ -169,11 +251,54 @@ def _wait(procs, logs, deadline: float, every: int = 600) -> None:
         raise RuntimeError(f"a training process failed, see logs {logs}")
 
 
+def _n_proc_da(cfg, parallel: int) -> int:
+    """nnU-Net data-augmentation workers per training process: detector.n_proc_da if set
+    (choose it from `profile_detector`), else the CPUs shared out between parallel folds."""
+    v = cfg["detector"].get("n_proc_da")
+    return int(v) if v else max(1, (os.cpu_count() or 4) // parallel - 1)
+
+
+def _sec_per_epoch(cfg, fold: int) -> float | None:
+    """Recent seconds per epoch of this fold, else the profiled value, else None."""
+    d = cfg["detector"]
+    fd = nn.fold_dir(_w(cfg, "nnUNet_results"), d["dataset_name"], fold, d["trainer"],
+                     configuration=d["configuration"])
+    sec = nn.epoch_seconds(fd) if fd.exists() else []
+    if len(sec) >= 3:
+        return float(np.median(sec[-10:]))
+    p = _w(cfg, "logs", "profile_detector.csv")
+    if p.exists():
+        prof = pd.read_csv(p)
+        if "n_proc_da" in prof:
+            par = prof[prof.parallel_folds > 1] if (prof.parallel_folds > 1).any() else prof
+            same = par[par.n_proc_da == _n_proc_da(cfg, int(par.parallel_folds.max()))]
+            prof = same if len(same) else par
+        return float(prof.sec_per_epoch.median())
+    return None
+
+
+def _train_deadline(cfg, fold: int, deadline: float, val_hours: float = 1.0, margin_min: float = 15) -> float:
+    """When the trainer should save + exit. The hour for the out-of-fold validation is reserved
+    only if the fold can finish training in this session; otherwise train until shortly before
+    the end (the next session resumes; a finished-but-unvalidated fold resumes as 'needs_val')."""
+    d = cfg["detector"]
+    fd = nn.fold_dir(_w(cfg, "nnUNet_results"), d["dataset_name"], fold, d["trainer"],
+                     configuration=d["configuration"])
+    done = nn.current_epoch(fd) if fd.exists() else 0
+    sec = _sec_per_epoch(cfg, fold)
+    if sec is None:                                   # unknown speed: old, conservative rule
+        return deadline - val_hours * 3600
+    finish = time.time() + max(0, d["epochs"] - done) * sec + 300   # +5 min start-up / compile
+    will_finish = finish + val_hours * 3600 < deadline
+    print(f"fold {fold}: {done}/{d['epochs']} epochs, ~{sec:.0f} s/epoch -> "
+          f"{'finishes this session (1 h kept for OOF validation)' if will_finish else 'continues next session'}")
+    return deadline - (val_hours * 3600 if will_finish else margin_min * 60)
+
+
 def _run_folds(cfg, folds: list[int], deadline: float, extra_env: dict | None = None,
                log_tag: str = "nnunet") -> None:
     """Train folds on all GPUs in parallel (one fold per GPU), in waves if folds > GPUs."""
     n = max(1, _n_gpus())
-    cpus = os.cpu_count() or 4
     for i in range(0, len(folds), n):
         wave = folds[i:i + n]
         procs, logs = [], []
@@ -182,8 +307,8 @@ def _run_folds(cfg, folds: list[int], deadline: float, extra_env: dict | None = 
             if c is None:
                 continue
             cmd, env = c
-            env.update({"nnUNet_n_proc_DA": str(max(1, cpus // len(wave) - 1)),
-                        "TWINMET_DEADLINE": str(deadline - 3600)})  # leave ~1 h for the OOF validation
+            env.update({"nnUNet_n_proc_DA": str(_n_proc_da(cfg, len(wave))),
+                        "TWINMET_DEADLINE": str(_train_deadline(cfg, k, deadline))})
             env.update(extra_env or {})
             log = _w(cfg, "logs", f"{log_tag}_fold{k}.log")
             procs.append(_launch(cmd, log, env)); logs.append(log)
@@ -194,39 +319,102 @@ def _run_folds(cfg, folds: list[int], deadline: float, extra_env: dict | None = 
 
 
 # ------------------------------------------------------------------ profiling
-def profile_detector(cfg, epochs: int = 3) -> pd.DataFrame:
-    """Train every fold for `epochs` epochs (in parallel on all GPUs, as in the real run) into a
-    throw-away results folder and report seconds per epoch -> estimated hours for the full run."""
+def profile_detector(cfg, epochs: int = 3, n_proc_da=(1, 2, 3), solo: bool = True) -> pd.DataFrame:
+    """Measure nnU-Net speed on this machine before the real run (throw-away results folders).
+
+    * For every value in `n_proc_da`: all folds in parallel, one per GPU (as in the real run),
+      with that many data-augmentation workers per fold.
+    * solo=True: additionally fold 0 alone on GPU 0 with all CPUs. If the parallel runs are much
+      slower per epoch than the solo run, the 4 CPUs (not the GPUs) are the bottleneck.
+
+    Reports seconds/epoch, mean GPU utilisation and hours for `detector.epochs`, writes
+    logs/profile_detector.csv and suggests `detector.n_proc_da`."""
+    import shutil
+
     run(cfg, steps=["inventory", "split"])          # nnU-Net export needs manifests/split.csv
     pl.nnunet_prepare(cfg, num_proc=os.cpu_count() or 4)
-    prof = Path(cfg["paths"]["scratch_dir"]) / "profile_results"
-    folds = list(range(cfg["split"]["oof_folds"]))
-    procs, logs = [], []
-    n = max(1, _n_gpus())
     d = cfg["detector"]
-    for k in folds[:n]:
-        env = dict(pl._trainer_env(cfg), CUDA_VISIBLE_DEVICES=str(k))   # same settings as the real run
-        cmd = nn.cmd_train(d["dataset_id"], k, d["configuration"], d["trainer"])
-        env.update({"nnUNet_results": str(prof), "TWINMET_EXIT_AFTER": str(epochs),
-                    "nnUNet_n_proc_DA": str(max(1, (os.cpu_count() or 4) // min(n, len(folds)) - 1))})
-        log = _w(cfg, "logs", f"profile_fold{k}.log")
-        procs.append(_launch(cmd, log, env)); logs.append(log)
-    _wait(procs, logs, time.time() + 3 * 3600, every=120)
+    folds = list(range(cfg["split"]["oof_folds"]))
+    n = max(1, _n_gpus())
+    cpus = os.cpu_count() or 4
+    settings = [(folds[:n], int(k)) for k in n_proc_da]
+    if solo and n > 1:
+        settings.append((folds[:1], max(1, cpus - 1)))
     rows = []
-    for k in folds[:n]:
-        sec = nn.epoch_seconds(nn.fold_dir(prof, d["dataset_name"], k, d["trainer"], configuration=d["configuration"]))
-        steady = float(np.median(sec[1:])) if len(sec) > 1 else (sec[0] if sec else float("nan"))
-        rows.append({"fold": k, "epochs_measured": len(sec), "sec_per_epoch": steady,
-                     "hours_for_full_run": steady * d["epochs"] / 3600,
-                     "parallel_folds": min(n, len(folds))})
+    with GpuMonitor(_w(cfg, "logs", "gpu_util.csv"), tag="profile") as mon:
+        for run_folds, npda in settings:
+            tag = f"{len(run_folds)}fold_da{npda}"
+            mon.tag = f"profile_{tag}"
+            prof = Path(cfg["paths"]["scratch_dir"]) / f"profile_results_{tag}"
+            shutil.rmtree(prof, ignore_errors=True)
+            procs, logs = [], []
+            t0 = time.time()
+            for g, k in enumerate(run_folds):
+                env = dict(pl._trainer_env(cfg), CUDA_VISIBLE_DEVICES=str(g))   # same settings as the real run
+                env.update({"nnUNet_results": str(prof), "TWINMET_EXIT_AFTER": str(epochs),
+                            "nnUNet_n_proc_DA": str(npda)})
+                log = _w(cfg, "logs", f"profile_{tag}_fold{k}.log")
+                cmd = nn.cmd_train(d["dataset_id"], k, d["configuration"], d["trainer"])
+                procs.append(_launch(cmd, log, env)); logs.append(log)
+            _wait(procs, logs, time.time() + 2 * 3600, every=120)
+            util = mon.mean_util(t0 + 120, time.time())     # skip start-up / first-batch compile
+            for g, k in enumerate(run_folds):
+                sec = nn.epoch_seconds(nn.fold_dir(prof, d["dataset_name"], k, d["trainer"],
+                                                   configuration=d["configuration"]))
+                steady = float(np.median(sec[1:])) if len(sec) > 1 else (sec[0] if sec else float("nan"))
+                rows.append({"setting": tag, "parallel_folds": len(run_folds), "n_proc_da": npda, "fold": k,
+                             "gpu": g, "epochs_measured": len(sec), "sec_per_epoch": steady,
+                             "gpu_util_pct": util.get(g, float("nan")),
+                             "hours_for_full_run": steady * d["epochs"] / 3600})
+            shutil.rmtree(prof, ignore_errors=True)
     out = pd.DataFrame(rows)
     out.to_csv(_w(cfg, "logs", "profile_detector.csv"), index=False)
     print(out.round(2).to_string(index=False))
+    par = out[out.parallel_folds == out.parallel_folds.max()]
+    if len(par) and par.sec_per_epoch.notna().any():
+        by = par.groupby("n_proc_da").sec_per_epoch.max()        # a wave lasts as long as its slowest fold
+        best = int(by.idxmin())
+        print(f"\nfastest parallel setting: n_proc_da={best} ({by[best]:.0f} s/epoch, "
+              f"{by[best] * d['epochs'] / 3600:.1f} h for {d['epochs']} epochs + ~0.5-1 h OOF validation per fold)."
+              f"\n-> set detector.n_proc_da={best} (configs/default.yaml or load_config(..., ['detector.n_proc_da={best}']))")
+        s = out[out.parallel_folds == 1]
+        if len(s) and s.sec_per_epoch.notna().any():
+            ratio = by[best] / float(s.sec_per_epoch.iloc[0])
+            print(f"parallel / solo time per epoch = {ratio:.2f} "
+                  + ("-> CPU-bound: two GPUs give clearly less than 2x" if ratio > 1.3 else "-> both GPUs scale well"))
     print("Note: each fold also needs ~0.5-1 h for its out-of-fold validation (no TTA).")
     return out
 
 
 # ------------------------------------------------------------------ run
+def _candidates(cfg, workers: int, need, deadline: float) -> None:
+    """Candidates for oof + val/test(/beamster), overlapping GPU and CPU work:
+    nnU-Net prediction of the next source runs on all GPUs in the background while the CPUs build
+    the candidate cache of the previous one (oof first: its probability maps already exist)."""
+    todo = [s for s in ["oof"] + _sources(cfg) if not _w(cfg, "candidates", f"{s}.csv").exists()]
+    queue = [s for s in todo if s != "oof"]
+
+    def launch():
+        while queue:
+            src = queue.pop(0)
+            if not need(1.0, f"candidates {src}"):
+                queue.clear()
+                return None
+            return src, pl.nnunet_predict(cfg, src, wait=False)
+        return None
+
+    job = launch()
+    if "oof" in todo and need(0.3, "candidates oof"):
+        pl.build_cache(cfg, "oof", workers)
+    while job is not None:
+        src, bg = job
+        if not bg.wait(deadline - 600):
+            print(f"prediction of {src} stopped at the session budget -> continues next session")
+            return
+        job = launch()                       # next source on the GPUs ...
+        pl.build_cache(cfg, src, workers, delete_npz=True)   # ... while this one is cached on CPU
+
+
 def run(cfg, steps=None, hours: float | None = None, extra_seeds: bool = False, workers: int = 3) -> pd.DataFrame:
     t0 = time.time()
     hours = hours or cfg["experiment"]["session_hours"]
@@ -242,67 +430,63 @@ def run(cfg, steps=None, hours: float | None = None, extra_seeds: bool = False, 
             return False
         return True
 
-    for step in steps:
-        st = status(cfg).set_index("step")
-        if st.loc[step, "done"]:
-            print(f"[done] {step}  {st.loc[step, 'detail']}")
-            continue
-        print(f"\n===== {step}  ({left():.2f} h left) =====", flush=True)
-        if step == "inventory":
-            if not _w(cfg, "manifests", "ucsf_scans.csv").exists():
-                pl.run_inventory(cfg, "ucsf", workers + 1)
-            if cfg["paths"].get("beamster_root") and not _w(cfg, "manifests", "beamster_scans.csv").exists():
-                pl.run_inventory(cfg, "beamster", workers + 1)
-        elif step == "split":
-            pl.run_split(cfg)
-        elif step == "detector":
-            if not need(1.5, step):
-                break
-            pl.nnunet_prepare(cfg, num_proc=os.cpu_count() or 4)
-            todo = [k for k in range(cfg["split"]["oof_folds"]) if pl.fold_status(cfg, k)["state"] != "done"]
-            _run_folds(cfg, todo, deadline)
-        elif step == "candidates":
-            for src in ["oof"] + _sources(cfg):
-                if _w(cfg, "candidates", f"{src}.csv").exists():
-                    continue
-                if not need(0.3 if src == "oof" else 1.0, f"candidates {src}"):
+    mon = GpuMonitor(_w(cfg, "logs", "gpu_util.csv"), tag="run")
+    with mon:
+        for step in steps:
+            st = status(cfg).set_index("step")
+            if st.loc[step, "done"]:
+                print(f"[done] {step}  {st.loc[step, 'detail']}")
+                continue
+            print(f"\n===== {step}  ({left():.2f} h left) =====", flush=True)
+            mon.tag = step
+            if step == "inventory":
+                if not _w(cfg, "manifests", "ucsf_scans.csv").exists():
+                    pl.run_inventory(cfg, "ucsf", workers + 1)
+                if cfg["paths"].get("beamster_root") and not _w(cfg, "manifests", "beamster_scans.csv").exists():
+                    pl.run_inventory(cfg, "beamster", workers + 1)
+            elif step == "split":
+                pl.run_split(cfg)
+            elif step == "detector":
+                if not need(1.5, step):
                     break
-                if src != "oof":
-                    pl.nnunet_predict(cfg, src)
-                pl.build_cache(cfg, src, workers, delete_npz=src != "oof")
-        elif step == "pairs":
-            pl.mine_pairs(cfg, "oof")
-        elif step == "pilot":
-            if not need(0.5, step):
+                pl.nnunet_prepare(cfg, num_proc=os.cpu_count() or 4)
+                todo = [k for k in range(cfg["split"]["oof_folds"]) if pl.fold_status(cfg, k)["state"] != "done"]
+                _run_folds(cfg, todo, deadline)
+            elif step == "candidates":
+                _candidates(cfg, workers, need, deadline)
+            elif step == "pairs":
+                pl.mine_pairs(cfg, "oof")
+            elif step == "pilot":
+                if not need(0.5, step):
+                    break
+                pl.train_scorers(cfg, ["D"], cfg["scorer"]["pilot_lambdas"], cfg["scorer"]["seeds"], deadline=deadline - 600)
+                if all(_runs_done(cfg, ["D"], cfg["scorer"]["pilot_lambdas"], cfg["scorer"]["seeds"])):
+                    _choose_lambda(cfg)
+            elif step == "cells":
+                if not need(0.5, step):
+                    break
+                pl.train_scorers(cfg, ["A", "B", "C", "D"], [chosen_lambda(cfg)], cfg["scorer"]["seeds"],
+                                 deadline=deadline - 600)
+            elif step == "seeds":
+                if not need(0.5, step):
+                    break
+                pl.train_scorers(cfg, cfg["scorer"]["extra_seed_cells"], [chosen_lambda(cfg)],
+                                 cfg["scorer"]["extra_seeds"], deadline=deadline - 600)
+            elif step == "score":
+                if not need(0.3, step):
+                    break
+                for src in _sources(cfg):
+                    if _score_stale(cfg, src) or not _w(cfg, "scores", f"{src}.csv").exists():
+                        pl.score_split(cfg, src)
+            elif step == "evaluate":
+                for src in _sources(cfg):          # val first: it locks the operating thresholds
+                    if _eval_stale(cfg, src):
+                        pl.evaluate(cfg, src)
+                        if src != "val":
+                            pl.pair_accuracy(cfg, src)
+            if not status(cfg).set_index("step").loc[step, "done"]:
+                print(f"'{step}' not finished in this session -> later steps wait for the next session")
                 break
-            pl.train_scorers(cfg, ["D"], cfg["scorer"]["pilot_lambdas"], cfg["scorer"]["seeds"], deadline=deadline - 600)
-            if all(_runs_done(cfg, ["D"], cfg["scorer"]["pilot_lambdas"], cfg["scorer"]["seeds"])):
-                _choose_lambda(cfg)
-        elif step == "cells":
-            if not need(0.5, step):
-                break
-            pl.train_scorers(cfg, ["A", "B", "C", "D"], [chosen_lambda(cfg)], cfg["scorer"]["seeds"],
-                             deadline=deadline - 600)
-        elif step == "seeds":
-            if not need(0.5, step):
-                break
-            pl.train_scorers(cfg, cfg["scorer"]["extra_seed_cells"], [chosen_lambda(cfg)],
-                             cfg["scorer"]["extra_seeds"], deadline=deadline - 600)
-        elif step == "score":
-            if not need(0.3, step):
-                break
-            for src in _sources(cfg):
-                if _score_stale(cfg, src) or not _w(cfg, "scores", f"{src}.csv").exists():
-                    pl.score_split(cfg, src)
-        elif step == "evaluate":
-            for src in _sources(cfg):          # val first: it locks the operating thresholds
-                if _eval_stale(cfg, src):
-                    pl.evaluate(cfg, src)
-                    if src != "val":
-                        pl.pair_accuracy(cfg, src)
-        if not status(cfg).set_index("step").loc[step, "done"]:
-            print(f"'{step}' not finished in this session -> later steps wait for the next session")
-            break
     final = status(cfg)
     print(final.to_string(index=False))
     print(f"session used {(time.time() - t0) / 3600:.2f} h")

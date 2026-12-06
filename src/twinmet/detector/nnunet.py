@@ -120,11 +120,31 @@ def cmd_train(dataset_id: int, fold: int, configuration="3d_fullres", trainer="n
 
 
 def cmd_predict(dataset_id: int, in_dir, out_dir, folds=(0, 1), configuration="3d_fullres",
-                trainer="nnUNetTrainer_Short", checkpoint="checkpoint_final.pth", tta: bool = False) -> list[str]:
+                trainer="nnUNetTrainer_Short", checkpoint="checkpoint_final.pth", tta: bool = False,
+                num_parts: int = 1, part_id: int = 0, npp: int | None = None, nps: int | None = None) -> list[str]:
+    """num_parts/part_id split the input folder between GPUs (run once per GPU with its own
+    CUDA_VISIBLE_DEVICES); npp/nps = CPU processes for preprocessing / export (nnU-Net default 3)."""
     c = ["nnUNetv2_predict", "-i", str(in_dir), "-o", str(out_dir), "-d", str(dataset_id),
          "-c", configuration, "-tr", trainer, "-f", *map(str, folds), "-chk", checkpoint,
-         "--save_probabilities"]
+         "--save_probabilities", "--continue_prediction"]
+    if num_parts > 1:
+        c += ["-num_parts", str(num_parts), "-part_id", str(part_id)]
+    if npp is not None:
+        c += ["-npp", str(npp)]
+    if nps is not None:
+        c += ["-nps", str(nps)]
     return c + ([] if tta else ["--disable_tta"])
+
+
+def current_epoch(log_dir) -> int:
+    """Approximate number of epochs done (highest 'Epoch N' line + 1, off by at most one if a
+    session was killed mid-epoch); robust to epochs that were logged twice after a resume."""
+    import re
+    last = -1
+    for f in sorted(Path(log_dir).glob("training_log_*.txt")):
+        for m in re.findall(r"Epoch (\d+)\s*$", f.read_text(errors="ignore"), flags=re.M):
+            last = max(last, int(m))
+    return last + 1
 
 
 def oof_done(results_dir, dataset_name, fold, n_val_cases: int, **kw) -> bool:
