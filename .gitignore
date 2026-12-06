@@ -4,7 +4,6 @@ __pycache__/
 .ipynb_checkpoints/
 # never commit data, predictions or checkpoints (UCSF-BMSR licence)
 twinmet_work/
-data/
 *.nii
 *.nii.gz
 *.npz
