@@ -8,11 +8,11 @@ project:
 
 paths:
   # Root folder for everything the pipeline writes (manifests, nnU-Net folders, candidates, runs).
-  work_dir: auto           # Kaggle: /kaggle/working/twinmet_work ; Colab: /content/drive/MyDrive/twinmet_work
-  scratch_dir: auto        # big non-persistent disk for nnU-Net raw/preprocessed (Kaggle /tmp, Colab /content)
+  work_dir: auto # Kaggle: /kaggle/working/twinmet_work ; Colab: /content/drive/MyDrive/twinmet_work
+  scratch_dir: auto # big non-persistent disk for nnU-Net raw/preprocessed (Kaggle /tmp, Colab /content)
   # Read-only inputs. On Kaggle these are attached datasets under /kaggle/input/<slug>.
-  ucsf_root: auto          # folder that contains UCSF-BMSR case folders (searched recursively)
-  beamster_root: auto      # folder that contains BEAMSTER (optional, external test)
+  ucsf_root: auto # folder that contains UCSF-BMSR case folders (searched recursively)
+  beamster_root: auto # folder that contains BEAMSTER (optional, external test)
 
 data:
   # File-name patterns (glob, relative to a case folder). First match wins.
@@ -20,24 +20,24 @@ data:
   ucsf:
     # UCSF_BrainMetastases_v1.3: UCSF_BrainMetastases_TRAIN/<100101A>/<100101A>_{T1post,T1pre,FLAIR,
     # subtraction,T2Synth,seg,BraTS-seg}.nii.gz. Native space, skull-stripped, spacing varies per scan.
-    t1post: ["*_T1post.nii.gz", "*_T1post.nii"]   # Kaggle may un-gzip uploads
+    t1post: ["*_T1post.nii.gz", "*_T1post.nii"] # Kaggle may un-gzip uploads
     # Original binary annotation (1 = enhancing metastasis). Do NOT use *_BraTS-seg (labels 1/2/3 with
     # 2 = oedema, only 324 pre-operative cases, revised in 2023).
-    seg:    ["*_seg.nii.gz", "*_seg.nii"]
+    seg: ["*_seg.nii.gz", "*_seg.nii"]
     lesion_labels: [1]
     # v1.3 contains only TRAIN (461 scans / 314 patients); the 99-patient test has no public labels.
     official_test_hint: null
     # Patient ID = first 6 digits of the scan ID (100104A, 100104B -> patient 100104)
     patient_id_regex: "^(\\d{6})"
     patient_id_sep: null
-    metadata_xlsx: "TableS1_UCSF_BrainMetastases_SubjectInfo.xlsx"   # relative to ucsf_root
+    metadata_xlsx: "TableS1_UCSF_BrainMetastases_SubjectInfo.xlsx" # relative to ucsf_root
   beamster:
     # HF MedOtter/BEAMSTER: dataset/Dataset_{A,B}/Dataset_A_001.nii.gz (T1-post) + Dataset_A_001_segm.nii.gz
     t1post: ["Dataset_*_[0-9][0-9][0-9].nii.gz"]
-    seg:    ["*_segm.nii.gz"]
+    seg: ["*_segm.nii.gz"]
     lesion_labels: "nonzero"
-    patient_id_regex: "^(.*)$"     # one scan per patient
-  small_lesion_mm3: 100.0      # primary endpoint: lesions < 100 mm^3
+    patient_id_regex: "^(.*)$" # one scan per patient
+  small_lesion_mm3: 100.0 # primary endpoint: lesions < 100 mm^3
   size_bins_mm3: [0, 10, 100, 1000, 1.0e9]
 
 split:
@@ -55,63 +55,64 @@ detector:
   dataset_id: 501
   dataset_name: Dataset501_UCSFBMSR_T1post
   configuration: 3d_fullres
-  trainer: nnUNetTrainer_Short     # copied into nnunetv2 by `twinmet.detector.install_trainer`
+  trainer: nnUNetTrainer_Short # copied into nnunetv2 by `twinmet.detector.install_trainer`
   epochs: 120
   iters_per_epoch: 250
-  save_every: 5                    # extra safety; the trainer also saves + exits cleanly at the session deadline
+  save_every: 5 # extra safety; the trainer also saves + exits cleanly at the session deadline
   plans: nnUNetPlans
-  tta: false                       # mirroring TTA for OOF validation and prediction (~8x slower when true)
-  n_proc_da: null                  # nnU-Net augmentation workers per fold; null = CPUs/parallel folds - 1
-                                   # (=1 on Kaggle's 4 vCPU). Set it from `MODE = "profile"` (logs/profile_detector.csv)
-  predict_npp: null                # nnUNetv2_predict preprocessing workers per GPU part (null = 1)
-  predict_nps: null                # nnUNetv2_predict export workers per GPU part (null = CPUs/GPUs - npp)
+  tta: false # mirroring TTA for OOF validation and prediction (~8x slower when true)
+  n_proc_da:
+    2 # nnU-Net augmentation workers per fold; null = CPUs/parallel folds - 1
+    # (=1 on Kaggle's 4 vCPU). Set it from `MODE = "profile"` (logs/profile_detector.csv)
+  predict_npp: null # nnUNetv2_predict preprocessing workers per GPU part (null = 1)
+  predict_nps: null # nnUNetv2_predict export workers per GPU part (null = CPUs/GPUs - npp)
 
 candidates:
-  prob_threshold: 0.05             # low proposal threshold (tune on validation)
+  prob_threshold: 0.05 # low proposal threshold (tune on validation)
   min_voxels: 2
-  peak_min_distance_mm: 4.0        # split a component into several candidates if peaks are this far apart
+  peak_min_distance_mm: 4.0 # split a component into several candidates if peaks are this far apart
   peak_min_prob: 0.10
   # candidate <-> reference matching for training labels
   pos_iou: 0.10
-  ambiguous_dilate_mm: 2.0         # unmatched candidates touching dilated GT are "ambiguous" -> excluded
+  ambiguous_dilate_mm: 2.0 # unmatched candidates touching dilated GT are "ambiguous" -> excluded
 
 contrast:
   radii_mm: [1.5, 3.0, 5.0]
-  pairing_radius_mm: 3.0           # fixed contrast used for appearance matching
+  pairing_radius_mm: 3.0 # fixed contrast used for appearance matching
   mad_floor: 0.05
   min_ring_voxels: 20
 
 pairs:
-  caliper_sd: 0.5                  # max standardized distance in (log-volume, contrast)
-  match_detector_score: false      # also balance on detector score (reported either way)
+  caliper_sd: 0.5 # max standardized distance in (log-volume, contrast)
+  match_detector_score: false # also balance on detector score (reported either way)
 
 scorer:
   core_mm: 16
   context_mm: 48
-  core_voxels: 32                  # core crop resampled to 32^3  (0.5 mm)
-  context_voxels: 32               # context crop resampled to 32^3 (1.5 mm)
-  channels: [image, cand_mask]     # optional: contrast_map
+  core_voxels: 32 # core crop resampled to 32^3  (0.5 mm)
+  context_voxels: 32 # context crop resampled to 32^3 (1.5 mm)
+  channels: [image, cand_mask] # optional: contrast_map
   width: 24
   dropout: 0.2
   epochs: 40
   batch_size: 64
   lr: 3.0e-4
   weight_decay: 1.0e-4
-  pair_lambda: 1.0                 # used by the `scorers` CLI stage; the experiment runner picks it from the pilot
-  pilot_lambdas: [0.0, 0.25, 1.0]  # E3: cell D at each lambda, chosen on validation (sens <100 mm3 @1 FP/scan)
-  neg_per_scan: 30                 # random negatives per scan for the BCE pool (shared by all cells)
-  augment: geometric               # none | geometric | geometric_intensity
+  pair_lambda: 1.0 # used by the `scorers` CLI stage; the experiment runner picks it from the pilot
+  pilot_lambdas: [0.0, 0.25, 1.0] # E3: cell D at each lambda, chosen on validation (sens <100 mm3 @1 FP/scan)
+  neg_per_scan: 30 # random negatives per scan for the BCE pool (shared by all cells)
+  augment: geometric # none | geometric | geometric_intensity
   num_workers: 2
   amp: true
   val_every: 2
   cells: [A, B, C, D]
   seeds: [2026]
-  extra_seeds: [1, 2]              # E5 (optional): repeat these cells with more seeds
+  extra_seeds: [1, 2] # E5 (optional): repeat these cells with more seeds
   extra_seed_cells: [C, D]
 
 experiment:
-  session_hours: 11.3              # Kaggle stops a session at 12 h; leave time for the output to be saved
-  sources: [val, test]             # + beamster automatically when paths.beamster_root is set
+  session_hours: 11.3 # Kaggle stops a session at 12 h; leave time for the output to be saved
+  sources: [val, test] # + beamster automatically when paths.beamster_root is set
 
 eval:
   match_iou: 0.10
