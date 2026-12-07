@@ -51,6 +51,8 @@ src/twinmet/
   demo.py                      Analyzer (1 volume → kết quả) + giao diện Gradio
 notebooks/twinmet_experiments.ipynb   notebook duy nhất: setup → smoke/profile/run → kết quả → demo
 splits/ucsf_split.csv          split đã khóa (chỉ ID, không có dữ liệu ảnh)
+scripts/fetch_kaggle_output.ps1 / .sh   tải output Kaggle về twinmet_work/ và cập nhật reports/kaggle/ (mục 9)
+reports/kaggle/                bảng kết quả tổng hợp của lần chạy Kaggle gần nhất (được commit)
 tests/                         test evaluator + smoke test end-to-end trên dữ liệu giả lập
 ```
 
@@ -133,6 +135,53 @@ Ghi đè tham số: `--set scorer.epochs=20 detector.epochs=2`.
 `summary.csv` (sens ổ nhỏ @0.5/1/2 FP, CI 95 %, điểm vận hành khóa từ val, Dice), `paired_differences.csv`
 (D−C, D−B, tương tác (D−C)−(B−A), mỗi phương pháp − detector), `lesions.csv` (từng ổ: phát hiện, Dice),
 `pair_accuracy.csv`, `froc.pkl`.
+
+## 9. Lấy kết quả từ Kaggle về máy và chia sẻ cho nhóm
+
+Output của notebook trên Kaggle gồm cả BEAMSTER, bản copy repo (`twinmet_repo/`) và `twinmet_work/`.
+Script `scripts/fetch_kaggle_output.*` **chỉ tải `twinmet_work/`** (bỏ luôn `cache/` và `nnUNet_results/` vì rất nặng),
+chép vào `twinmet_work/` của repo, rồi chép các bảng kết quả nhỏ sang `reports/kaggle/` để commit.
+
+**Chuẩn bị (một lần):**
+
+1. `pip install -U kaggle` (cần bản mới để có `--file-pattern`; bản cũ vẫn chạy được nhưng sẽ tải toàn bộ rồi xóa phần thừa).
+2. Kaggle → *Settings → API → Create New Token* → đặt `kaggle.json` vào `%USERPROFILE%\.kaggle\` (Windows)
+   hoặc `~/.kaggle/` (macOS/Linux). Thành viên khác cần được owner **share notebook** (quyền xem) mới tải được.
+3. Tên notebook mặc định trong script là `lngphthao/twinmet-experiments` (lấy từ URL `kaggle.com/code/<owner>/<slug>`).
+   Nếu khác, sửa biến `Kernel`/`KERNEL` ở đầu script hoặc đặt biến môi trường `TWINMET_KERNEL`.
+
+**Mỗi lần notebook chạy xong** (mở terminal ở thư mục gốc repo):
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File scripts\fetch_kaggle_output.ps1
+```
+
+```bash
+# macOS / Linux / Git Bash
+bash scripts/fetch_kaggle_output.sh
+```
+
+Tùy chọn: `-Version 12` / `-v 12` để lấy một version cụ thể; `-Full` / `--full` để tải cả `cache/` và
+`nnUNet_results/` (chỉ cần khi chạy demo hoặc suy luận trên máy).
+
+Sau đó commit kết quả để cả nhóm theo dõi:
+
+```bash
+git add reports/kaggle
+git commit -m "results: kaggle run <ngày>"
+git push
+```
+
+**Những gì được commit và không được commit:**
+
+| Thư mục | Commit? | Lý do |
+|---|---|---|
+| `reports/kaggle/` (`summary.csv`, `paired_differences.csv`, `pair_accuracy.csv`, `chosen_lambda.json`, `info.json`, `balance_*.csv`, `split_report.csv`, `config_used.yaml`, `SOURCE.txt`) | **Có** | Chỉ số tổng hợp, nhỏ; lịch sử git cho thấy kết quả thay đổi qua từng lần chạy |
+| `twinmet_work/` | **Không** (đã có trong `.gitignore`) | Chứa dữ liệu suy ra từ UCSF-BMSR (cache ảnh, tọa độ và thể tích từng ổ, dự đoán), giấy phép không cho chia sẻ; checkpoint `.pt`/`.pth` vượt giới hạn 100 MB/file của GitHub |
+
+Muốn tiếp tục chạy trên Kaggle thì **không cần** tải về máy: attach output của version trước vào notebook,
+ô setup sẽ tự khôi phục `twinmet_work` (mục 6).
 
 ## Tài liệu tham khảo chính
 

@@ -1,0 +1,4 @@
+split,patients,scans,lesions,small_lesions
+fit,204,306,3018,2016
+test,63,92,859,564
+val,47,63,463,254
