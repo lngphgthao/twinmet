@@ -226,8 +226,7 @@ def nnunet_predict(cfg, which: str, checkpoint: str = "checkpoint_final.pth", wa
     d = cfg["detector"]
     raw = Path(envs["nnUNet_raw"]) / d["dataset_name"]
     if which == "beamster":
-        bdf = pd.read_csv(_w(cfg, "manifests", "beamster_scans.csv"))
-        in_dir = nn.export_images(bdf, raw / "imagesTs_beamster")
+        in_dir = nn.export_images(beamster_frame(cfg), raw / "imagesTs_beamster")
     else:
         in_dir = raw / f"imagesTs_{which}"
         if not in_dir.exists():
@@ -259,7 +258,7 @@ def nnunet_predict(cfg, which: str, checkpoint: str = "checkpoint_final.pth", wa
 def _prob_sources(cfg, source: str) -> tuple[pd.DataFrame, dict, object]:
     d = cfg["detector"]
     if source == "beamster":
-        df = pd.read_csv(_w(cfg, "manifests", "beamster_scans.csv"))
+        df = beamster_frame(cfg)
         labels = cfg["data"]["beamster"]["lesion_labels"]
         pdir = _scratch(cfg, "pred", "beamster")
         return df, {r.scan_id: pdir / f"{nn.case_name(r.scan_id)}.npz" for r in df.itertuples()}, labels
@@ -292,7 +291,14 @@ def build_cache(cfg, source: str, workers: int = 3, delete_npz: bool = False) ->
     from types import SimpleNamespace  # itertuples() namedtuples are not picklable across processes
     rows = [SimpleNamespace(**r._asdict()) for r in df.itertuples() if Path(paths[r.scan_id]).exists()]
     cache_dir = _w(cfg, "cache", "x").parent
-    jobs = [(r, paths[r.scan_id], cache_dir, dict(cfg), labels) for r in rows]
+    t = candidate_threshold(cfg)
+    if t is None:
+        raise RuntimeError("candidates.prob_threshold is 'auto' but no threshold was chosen yet: "
+                           "run choose_threshold(cfg) on the validation probability maps first")
+    ccfg = dict(cfg["candidates"], prob_threshold=t)
+    if not _w(cfg, "candidates", "params.json").exists():
+        stamp_candidates(cfg)
+    jobs = [(r, paths[r.scan_id], cache_dir, dict(cfg, candidates=ccfg), labels) for r in rows]
     all_c, all_l, geoms = [], [], []
     with ProcessPoolExecutor(max_workers=workers) as ex:
         for k, (c, l, g) in enumerate(ex.map(_process_one, jobs)):
@@ -311,8 +317,166 @@ def build_cache(cfg, source: str, workers: int = 3, delete_npz: bool = False) ->
     small = les.volume_mm3 < cfg["data"]["small_lesion_mm3"]
     print(f"{source}: {len(cands)} candidates on {len(geoms)} scans ({len(cands) / max(len(geoms), 1):.1f}/scan); "
           f"candidate recall all={les.covered.mean():.3f} small={les.loc[small, 'covered'].mean():.3f}")
-    print(cands.label.value_counts().to_dict())
+    print(cands.label.value_counts().to_dict(), f"(prob_threshold={t:g})")
     return cands
+
+
+# ------------------------------------------------------------------ 3b. candidate settings, threshold, BEAMSTER
+CANDIDATE_VERSION = 2   # 2: h-maxima peaks (saturated cores are no longer split), BEAMSTER cropped + resampled
+DERIVED_DIRS = ("candidates", "cache", "pairs", "runs", "scores", "results")   # all built from the candidates
+
+
+def candidate_params(cfg) -> dict:
+    """Everything the candidate tables depend on; a change invalidates candidates and every later step."""
+    return {"version": CANDIDATE_VERSION, "candidates": dict(cfg["candidates"]),
+            "beamster_resample_mm": cfg["data"]["beamster"].get("resample_mm"),
+            "small_lesion_mm3": cfg["data"]["small_lesion_mm3"]}
+
+
+def candidates_stale(cfg) -> bool:
+    p = _w(cfg, "candidates", "params.json")
+    have = [d for d in DERIVED_DIRS if Path(cfg["paths"]["work_dir"], d).exists() and any(Path(cfg["paths"]["work_dir"], d).iterdir())]
+    if not have:
+        return False
+    if not p.exists():
+        return True
+    return json.loads(json.dumps(candidate_params(cfg))) != json.load(open(p))
+
+
+def reset_candidates(cfg) -> None:
+    """Delete candidates and everything derived from them (cache, pairs, scorer runs, scores, results)
+    and stamp the current candidate settings. Detector checkpoints and OOF probability maps stay."""
+    import shutil
+    root = Path(cfg["paths"]["work_dir"])
+    for d in DERIVED_DIRS:
+        if (root / d).exists():
+            print(f"removing stale {root / d}", flush=True)
+            shutil.rmtree(root / d, ignore_errors=True)
+    stamp_candidates(cfg)
+
+
+def stamp_candidates(cfg) -> None:
+    with open(_w(cfg, "candidates", "params.json"), "w") as f:
+        json.dump(candidate_params(cfg), f, indent=2)
+
+
+def candidate_threshold(cfg) -> float | None:
+    """candidates.prob_threshold as a number; for 'auto' the value chosen on validation (None if not yet)."""
+    t = cfg["candidates"]["prob_threshold"]
+    if str(t).lower() != "auto":
+        return float(t)
+    p = _w(cfg, "candidates", "threshold.json")
+    return float(json.load(open(p))["prob_threshold"]) if p.exists() else None
+
+
+def _sweep_one(args):
+    from .cache import sweep_scan
+    row, npz, cfg, labels, thresholds = args
+    return sweep_scan(row, nn.load_probability(npz), cfg, labels, thresholds)
+
+
+def choose_threshold(cfg, workers: int = 3) -> float:
+    """Pick candidates.prob_threshold on VALIDATION probability maps (never test): the lowest value of
+    candidates.auto_thresholds whose candidates leave at most candidates.auto_max_unmatched_per_scan
+    unmatched candidates per scan (the scorer has to remove those); recall is reported for each value.
+    Writes candidates/threshold.json and candidates/threshold_sweep.csv."""
+    ccfg = cfg["candidates"]
+    grid = sorted({float(t) for t in ccfg.get("auto_thresholds", [0.05, 0.02, 0.01, 0.005])}, reverse=True)
+    cap = float(ccfg.get("auto_max_unmatched_per_scan", 10.0))
+    df, paths, labels = _prob_sources(cfg, "val")
+    from types import SimpleNamespace
+    rows = [SimpleNamespace(**r._asdict()) for r in df.itertuples() if Path(paths[r.scan_id]).exists()]
+    if not rows:
+        raise RuntimeError("no validation probability maps: run nnunet_predict(cfg, 'val') first")
+    jobs = [(r, paths[r.scan_id], dict(cfg), labels, grid) for r in rows]
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        per = pd.concat(list(ex.map(_sweep_one, jobs)), ignore_index=True)
+    g = per.groupby("threshold")
+    tab = pd.DataFrame({
+        "cands_per_scan": g.n_cands.sum() / len(rows),
+        "unmatched_per_scan": g.n_unmatched.sum() / len(rows),
+        "recall_all": g.hit_all.sum() / g.n_all.sum(),
+        "recall_small": g.hit_small.sum() / g.n_small.sum().clip(lower=1),
+    }).sort_index(ascending=False).reset_index()
+    ok = tab[tab.unmatched_per_scan <= cap]
+    t = float(ok.threshold.min()) if len(ok) else float(tab.threshold.max())
+    tab["chosen"] = tab.threshold == t
+    print(f"candidate threshold sweep on val ({len(rows)} scans; recall = some candidate with IoU >= "
+          f"{ccfg['pos_iou']:g}; cap {cap:g} unmatched/scan):")
+    print(tab.round(3).to_string(index=False))
+    tab.to_csv(_w(cfg, "candidates", "threshold_sweep.csv"), index=False)
+    with open(_w(cfg, "candidates", "threshold.json"), "w") as f:
+        json.dump({"prob_threshold": t, "rule": f"lowest of {grid} with <= {cap:g} unmatched/scan on val"}, f, indent=2)
+    return t
+
+
+def _resample_one(args):
+    r, out_dir, spacing_zyx, margin_mm = args
+    import SimpleITK as sitk
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    img_p, seg_p = out_dir / f"{r.scan_id}_t1post.nii.gz", out_dir / f"{r.scan_id}_seg.nii.gz"
+    if img_p.exists() and seg_p.exists():
+        return str(img_p), str(seg_p)
+    img = sitk.ReadImage(str(r.t1post))
+    seg = sitk.ReadImage(str(r.seg))
+    arr = sitk.GetArrayViewFromImage(img)
+    nz = np.argwhere(arr != 0)                              # skull-stripped: crop the empty field of view
+    sp_zyx = np.asarray(img.GetSpacing()[::-1])
+    m = np.ceil(margin_mm / sp_zyx).astype(int)
+    lo = np.maximum(nz.min(0) - m, 0) if len(nz) else np.zeros(3, int)
+    hi = np.minimum(nz.max(0) + m + 1, arr.shape) if len(nz) else np.asarray(arr.shape)
+    idx, size = [int(v) for v in lo[::-1]], [int(v) for v in (hi - lo)[::-1]]
+    img, seg = sitk.RegionOfInterest(img, size, idx), sitk.RegionOfInterest(seg, size, idx)
+    new_sp = [float(v) for v in spacing_zyx[::-1]]
+    new_size = [max(1, int(round(n * s / t))) for n, s, t in zip(img.GetSize(), img.GetSpacing(), new_sp)]
+
+    def rs(x, interp, pixel):
+        return sitk.Resample(x, new_size, sitk.Transform(), interp, x.GetOrigin(), new_sp, x.GetDirection(), 0, pixel)
+
+    sitk.WriteImage(rs(img, sitk.sitkLinear, sitk.sitkFloat32), str(img_p), useCompression=True)
+    sitk.WriteImage(rs(seg, sitk.sitkNearestNeighbor, seg.GetPixelID()), str(seg_p), useCompression=True)
+    return str(img_p), str(seg_p)
+
+
+def beamster_frame(cfg, workers: int = 3) -> pd.DataFrame:
+    """BEAMSTER manifest with t1post/seg pointing at copies cropped to the head and resampled to
+    data.beamster.resample_mm (z, y, x). BEAMSTER is 287x512x512 at 1.0x0.48x0.48 mm, ~25x the voxels
+    of a UCSF scan: native-resolution probability maps + caches filled the Kaggle disk. Resampling to
+    the UCSF training spacing also matches what the detector saw. Files live in scratch (rebuilt per session)."""
+    df = pd.read_csv(_w(cfg, "manifests", "beamster_scans.csv"))
+    sp = cfg["data"]["beamster"].get("resample_mm")
+    if not sp:
+        return df
+    out = _scratch(cfg, "beamster_rs", "x").parent
+    jobs = [(r, out, np.asarray(sp, float), 10.0) for r in df.itertuples()]
+    todo = sum(not (out / f"{r.scan_id}_t1post.nii.gz").exists() for r in df.itertuples())
+    if todo:
+        print(f"BEAMSTER: crop + resample {todo} scans to {sp} mm -> {out}", flush=True)
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        res = list(ex.map(_resample_one, jobs))
+    df = df.copy()
+    df["t1post"], df["seg"] = [a for a, _ in res], [b for _, b in res]
+    return df
+
+
+def disk_report(cfg) -> None:
+    """Free space of the work / scratch disks and the size of every top-level folder in them."""
+    import shutil
+    import subprocess
+    for name in ("work_dir", "scratch_dir"):
+        root = Path(cfg["paths"][name])
+        if not root.exists():
+            continue
+        u = shutil.disk_usage(root)
+        sizes = []
+        for d in sorted(root.iterdir()):
+            try:
+                out = subprocess.run(["du", "-sm", str(d)], capture_output=True, text=True, timeout=120).stdout
+                sizes.append(f"{d.name}={int(out.split()[0]) / 1024:.1f}G")
+            except Exception:
+                pass
+        print(f"disk {name} {root}: free {u.free / 2**30:.1f} of {u.total / 2**30:.1f} GB | " + " ".join(sizes), flush=True)
 
 
 def load_candidates(cfg, source: str) -> tuple[pd.DataFrame, list]:

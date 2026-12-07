@@ -25,7 +25,8 @@ def test_end_to_end(tmp_path):
                              "scorer.context_voxels=16", "scorer.width=8", "scorer.neg_per_scan=5",
                              "scorer.amp=false", "eval.n_bootstrap=50", "pairs.caliper_sd=2.0",
                              "data.ucsf.official_test_hint=null", "split.locked_file=null",
-                             "data.ucsf.metadata_xlsx=null", "scorer.pilot_lambdas=[0.0, 1.0]"])
+                             "data.ucsf.metadata_xlsx=null", "scorer.pilot_lambdas=[0.0, 1.0]",
+                             "candidates.prob_threshold=0.05"])
     scans, les = pl.run_inventory(cfg, "ucsf", workers=1)
     assert len(scans) >= 14 and les.volume_mm3.min() > 0
     df = pl.run_split(cfg)

@@ -198,8 +198,11 @@ def status(cfg) -> pd.DataFrame:
     else:
         add("detector", False)
     srcs = ["oof"] + _sources(cfg)
-    have = [s for s in srcs if _w(cfg, "candidates", f"{s}.csv").exists()]
-    add("candidates", len(have) == len(srcs), f"done: {have}")
+    stale = pl.candidates_stale(cfg)
+    have = [] if stale else [s for s in srcs if _w(cfg, "candidates", f"{s}.csv").exists()]
+    add("candidates", len(have) == len(srcs),
+        "STALE (settings changed) -> rebuilt by run()" if stale else
+        f"done: {have}; prob_threshold={pl.candidate_threshold(cfg)}")
     add("pairs", _w(cfg, "pairs", "pairs_oof.csv").exists())
     s0 = cfg["scorer"]["seeds"]
     pd_ = _runs_done(cfg, ["D"], cfg["scorer"]["pilot_lambdas"], s0)
@@ -390,9 +393,23 @@ def profile_detector(cfg, epochs: int = 3, n_proc_da=(1, 2, 3), solo: bool = Tru
 def _candidates(cfg, workers: int, need, deadline: float) -> None:
     """Candidates for oof + val/test(/beamster), overlapping GPU and CPU work:
     nnU-Net prediction of the next source runs on all GPUs in the background while the CPUs build
-    the candidate cache of the previous one (oof first: its probability maps already exist)."""
+    the candidate cache of the previous one (oof first: its probability maps already exist).
+    With candidates.prob_threshold = auto the validation maps are predicted first and the threshold
+    is chosen on them (pl.choose_threshold) before any cache is built."""
+    if pl.candidates_stale(cfg):
+        pl.reset_candidates(cfg)          # old candidates / cache / pairs / runs were built with other settings
+    elif not _w(cfg, "candidates", "params.json").exists():
+        pl.stamp_candidates(cfg)
+    if _w(cfg, "manifests", "split.csv").exists() and \
+            all(pl.fold_status(cfg, k)["state"] == "done" for k in range(cfg["split"]["oof_folds"])):
+        import shutil                     # training data are not needed any more: free the scratch disk
+        pre = Path(cfg["paths"]["scratch_dir"]) / "nnUNet_preprocessed"
+        if pre.exists():
+            print(f"removing {pre} (detector finished)", flush=True)
+            shutil.rmtree(pre, ignore_errors=True)
     todo = [s for s in ["oof"] + _sources(cfg) if not _w(cfg, "candidates", f"{s}.csv").exists()]
     queue = [s for s in todo if s != "oof"]
+    ready: list[str] = []                 # sources whose probability maps exist and wait for caching
 
     def launch():
         while queue:
@@ -403,9 +420,23 @@ def _candidates(cfg, workers: int, need, deadline: float) -> None:
             return src, pl.nnunet_predict(cfg, src, wait=False)
         return None
 
+    if pl.candidate_threshold(cfg) is None:   # 'auto' and not chosen yet: needs the val maps first
+        if "val" in queue:
+            queue.remove("val")
+        if not need(1.0, "candidates val (threshold)"):
+            return
+        bg = pl.nnunet_predict(cfg, "val", wait=False)
+        if not bg.wait(deadline - 600):
+            print("prediction of val stopped at the session budget -> continues next session")
+            return
+        pl.choose_threshold(cfg, workers)
+        if "val" in todo:
+            ready.append("val")
     job = launch()
     if "oof" in todo and need(0.3, "candidates oof"):
         pl.build_cache(cfg, "oof", workers)
+    for src in ready:
+        pl.build_cache(cfg, src, workers, delete_npz=True)
     while job is not None:
         src, bg = job
         if not bg.wait(deadline - 600):
@@ -438,6 +469,7 @@ def run(cfg, steps=None, hours: float | None = None, extra_seeds: bool = False, 
                 print(f"[done] {step}  {st.loc[step, 'detail']}")
                 continue
             print(f"\n===== {step}  ({left():.2f} h left) =====", flush=True)
+            pl.disk_report(cfg)
             mon.tag = step
             if step == "inventory":
                 if not _w(cfg, "manifests", "ucsf_scans.csv").exists():

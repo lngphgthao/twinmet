@@ -90,3 +90,29 @@ def test_candidate_extraction_and_labels():
     cands, les = label_candidates(lab, cands, gt, SP)
     assert (cands.label == "pos").sum() >= 1 and (cands.label == "neg").sum() >= 1
     assert les.covered.all()
+
+
+def test_saturated_lesion_is_one_candidate_but_separate_peaks_split():
+    """nnU-Net probabilities saturate at 1.0; a saturated core broken into patches by shallow dips
+    must stay ONE candidate (old local-maximum peaks gave one candidate per patch), while two
+    lesions joined by a deep valley are still split by the watershed."""
+    sp = (1.5, 0.86, 0.86)
+    z, y, x = np.ogrid[:30, :60, :90]
+
+    def dist(c):
+        return np.sqrt(((z - c[0]) * sp[0]) ** 2 + ((y - c[1]) * sp[1]) ** 2 + ((x - c[2]) * sp[2]) ** 2)
+
+    big = np.clip(1.6 - dist((15, 30, 25)) / 8, 0, 1)
+    rng = np.random.default_rng(0)
+    big[(big >= 0.999) & (rng.random(big.shape) < 0.75)] = 0.98      # patchy saturated core
+    gt = dist((15, 30, 25)) <= 8
+    lab_old, old = extract(big.astype(np.float32), sp, peak_h=None)
+    lab, new = extract(big.astype(np.float32), sp)
+    assert len(old) > 1 and len(new) == 1
+    cands, _ = label_candidates(lab, new, gt, sp)
+    assert (cands.iou >= 0.1).all()
+
+    # two peaks 14 mm apart, valley ~0.35 between them -> two candidates
+    pair = np.maximum(np.clip(1 - dist((15, 30, 40)) / 10, 0, 1), np.clip(1 - dist((15, 30, 56)) / 10, 0, 1))
+    _, two = extract(pair.astype(np.float32), sp)
+    assert len(two) == 2

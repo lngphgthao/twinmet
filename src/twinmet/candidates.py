@@ -1,7 +1,14 @@
 """Stage-1 candidates from a detector probability map (proposal §4.1).
 
-prob >= low threshold -> 26-connected components -> split components with several well-separated
-probability peaks (watershed) -> one candidate per region with its peak, mask and statistics.
+prob >= low threshold -> 26-connected components -> split a component only where it holds several
+h-maxima (peaks that rise at least `peak_h` above the saddle between them and lie at least
+`peak_min_distance_mm` apart; watershed) -> one candidate per region with its peak, mask and statistics.
+
+Why h-maxima and not "voxel == local maximum": nnU-Net probabilities saturate at exactly 1.0 inside
+most lesions, and the saturated core of a large lesion is often several disconnected patches. A
+plain local-maximum test turns every patch into a peak, so one lesion became dozens of candidates
+(each extra piece is a false positive for the lesion-level evaluator). An h-maximum is a peak with
+a dynamic >= h, so patches separated only by a shallow dip (1.0 -> 0.98 -> 1.0) form one marker.
 Candidates are then labelled positive / negative / ambiguous against the reference mask.
 """
 from __future__ import annotations
@@ -19,11 +26,41 @@ def _ellipsoid_footprint(radius_mm: float, spacing) -> np.ndarray:
     return ((zz * spacing[0]) ** 2 + (yy * spacing[1]) ** 2 + (xx * spacing[2]) ** 2) <= radius_mm ** 2
 
 
+def _markers(p: np.ndarray, m: np.ndarray, spacing, h: float, min_prob: float,
+             min_distance_mm: float) -> tuple[np.ndarray, int]:
+    """Labelled peak markers inside mask m: h-maxima of p with peak >= min_prob; of two markers
+    closer than min_distance_mm only the higher one is kept."""
+    from skimage.morphology import local_maxima, reconstruction
+
+    q = np.where(m, p, 0.0).astype(np.float64)
+    # h-dome reconstruction: every peak is cut to (its height - h) and lower peaks with a dynamic < h
+    # vanish; each remaining regional maximum is ONE connected plateau, even if the top of the peak
+    # in q was several disconnected saturated patches.
+    rec = reconstruction(np.maximum(q - h, 0.0), q, method="dilation")
+    lm = local_maxima(rec, connectivity=3, allow_borders=True)
+    lab, n = ndi.label(lm & m & (rec > 0), structure=lesions.structure(26))
+    if n <= 1:
+        return lab, n
+    top = np.asarray(ndi.maximum(p, lab, index=np.arange(1, n + 1)))
+    pos = np.asarray(ndi.maximum_position(p, lab, index=np.arange(1, n + 1)), dtype=float) * np.asarray(spacing)
+    keep: list[int] = []
+    for i in np.argsort(-top, kind="stable"):
+        if top[i] < min_prob:
+            continue
+        if all(np.linalg.norm(pos[i] - pos[j]) >= min_distance_mm for j in keep):
+            keep.append(int(i))
+    remap = np.zeros(n + 1, np.int32)
+    for k, i in enumerate(keep, start=1):
+        remap[i + 1] = k
+    return remap[lab], len(keep)
+
+
 def extract(prob: np.ndarray, spacing, *, threshold: float = 0.05, min_voxels: int = 2,
-            peak_min_distance_mm: float = 4.0, peak_min_prob: float = 0.10,
+            peak_min_distance_mm: float = 4.0, peak_min_prob: float = 0.10, peak_h: float = 0.2,
             connectivity: int = 26) -> tuple[np.ndarray, pd.DataFrame]:
     """Return (candidate label map int32, table). Table columns: cand, peak_z/y/x, max_prob,
-    mean_prob, n_voxels, volume_mm3, max_extent_mm, comp (parent component)."""
+    mean_prob, n_voxels, volume_mm3, max_extent_mm, comp (parent component).
+    peak_h=None restores the old plain local-maximum peaks (kept only for comparison)."""
     from skimage.segmentation import watershed
 
     comp_lab, n = lesions.components(prob >= threshold, connectivity)
@@ -41,8 +78,11 @@ def extract(prob: np.ndarray, spacing, *, threshold: float = 0.05, min_voxels: i
         if m.sum() < min_voxels:
             continue
         p = np.where(m, prob[sl], 0.0)
-        peaks = (p == ndi.maximum_filter(p, footprint=fp)) & m & (p >= peak_min_prob)
-        pk_lab, npk = ndi.label(peaks, structure=lesions.structure(26))  # plateaus -> one marker
+        if peak_h is None:
+            peaks = (p == ndi.maximum_filter(p, footprint=fp)) & m & (p >= peak_min_prob)
+            pk_lab, npk = ndi.label(peaks, structure=lesions.structure(26))  # plateaus -> one marker
+        else:
+            pk_lab, npk = _markers(p, m, spacing, peak_h, peak_min_prob, peak_min_distance_mm)
         if npk <= 1:
             regions = m.astype(np.int32)
         else:
@@ -65,6 +105,13 @@ def extract(prob: np.ndarray, spacing, *, threshold: float = 0.05, min_voxels: i
     cols = ["cand", "comp", "peak_z", "peak_y", "peak_x", "max_prob", "mean_prob", "n_voxels",
             "volume_mm3", "max_extent_mm"]
     return out, pd.DataFrame(rows, columns=cols)
+
+
+def extract_kwargs(ccfg: dict, threshold: float | None = None) -> dict:
+    """extract() keyword arguments from cfg['candidates'] (threshold given explicitly when 'auto')."""
+    t = ccfg["prob_threshold"] if threshold is None else threshold
+    return dict(threshold=float(t), min_voxels=ccfg["min_voxels"], peak_min_distance_mm=ccfg["peak_min_distance_mm"],
+                peak_min_prob=ccfg["peak_min_prob"], peak_h=ccfg.get("peak_h", 0.2))
 
 
 def overlap_table(gt_lab: np.ndarray, pred_lab: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

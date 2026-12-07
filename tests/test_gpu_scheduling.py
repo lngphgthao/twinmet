@@ -102,8 +102,26 @@ def test_candidates_overlap_order(cfg, monkeypatch):
 
     monkeypatch.setattr(pl, "nnunet_predict", fake_predict)
     monkeypatch.setattr(pl, "build_cache", fake_cache)
+    cfg["candidates"]["prob_threshold"] = 0.05
     experiment._candidates(cfg, 1, lambda h, w: True, time.time() + 3600)
     assert events == ["predict val", "cache oof", "wait val", "predict test", "cache val",
+                      "wait test", "cache test"]
+
+    # prob_threshold = auto: val is predicted and the threshold chosen on it before any cache is built
+    events.clear()
+    for s in ("oof", "val", "test"):
+        experiment._w(cfg, "candidates", f"{s}.csv").unlink()
+    cfg["candidates"]["prob_threshold"] = "auto"
+    pl.reset_candidates(cfg)                       # settings changed -> fresh start
+
+    def fake_choose(cfg, workers=3):
+        events.append("choose threshold")
+        experiment._w(cfg, "candidates", "threshold.json").write_text('{"prob_threshold": 0.01}')
+        return 0.01
+
+    monkeypatch.setattr(pl, "choose_threshold", fake_choose)
+    experiment._candidates(cfg, 1, lambda h, w: True, time.time() + 3600)
+    assert events == ["predict val", "wait val", "choose threshold", "predict test", "cache oof", "cache val",
                       "wait test", "cache test"]
 
 

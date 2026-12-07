@@ -47,7 +47,10 @@ class Analyzer:
         prob = self.probabilities(path)
         tmp = Path(tempfile.mkdtemp(prefix="twinmet_"))
         row = SimpleNamespace(scan_id="upload", patient_id="upload", t1post=path, seg=None)
-        cands, _, _ = process_scan(row, prob, tmp, self.cfg, "nonzero")
+        from .pipeline import candidate_threshold
+        t = candidate_threshold(self.cfg)                # 'auto' -> the value locked on validation
+        cfg = dict(self.cfg, candidates=dict(self.cfg["candidates"], prob_threshold=0.05 if t is None else t))
+        cands, _, _ = process_scan(row, prob, tmp, cfg, "nonzero")
         if self.scorer is not None and len(cands):
             cands["score"] = predict(self.scorer, cands, tmp, self.cfg, "context", self.dev, num_workers=0)
         else:
