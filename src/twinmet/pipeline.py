@@ -445,6 +445,18 @@ def beamster_frame(cfg, workers: int = 3) -> pd.DataFrame:
     of a UCSF scan: native-resolution probability maps + caches filled the Kaggle disk. Resampling to
     the UCSF training spacing also matches what the detector saw. Files live in scratch (rebuilt per session)."""
     df = pd.read_csv(_w(cfg, "manifests", "beamster_scans.csv"))
+    root = cfg["paths"].get("beamster_root")
+    if root and len(df) and not Path(df.t1post.iloc[0]).exists():
+        # manifest written in an earlier session with BEAMSTER somewhere else (e.g. downloaded into
+        # /kaggle/working, now attached under /kaggle/input): find the same files under the current root
+        # keyed without ".gz": a Kaggle *dataset* made from the files stores them un-gzipped (.nii)
+        index = {q.name.removesuffix(".gz"): str(q) for q in Path(root).rglob("*.nii*")}
+        df = df.copy()
+        for col in ("t1post", "seg"):
+            df[col] = [index.get(Path(v).name.removesuffix(".gz"), v) for v in df[col]]
+        lost = [v for v in df.t1post if not Path(v).exists()]
+        if lost:
+            raise FileNotFoundError(f"{len(lost)} BEAMSTER images not found under {root}, e.g. {lost[:2]}")
     sp = cfg["data"]["beamster"].get("resample_mm")
     if not sp:
         return df

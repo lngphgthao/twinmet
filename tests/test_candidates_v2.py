@@ -81,3 +81,28 @@ def test_beamster_crop_and_resample(tmp_path):
     vol_native = seg.sum() * 0.48 * 0.48 * 1.0
     vol_rs = (s.array > 0).sum() * np.prod(v.spacing)
     assert abs(vol_rs - vol_native) / vol_native < 0.35
+
+
+def test_beamster_manifest_paths_follow_the_attached_root(tmp_path):
+    import pandas as pd
+    new_root = tmp_path / "input" / "beamster-download" / "beamster" / "dataset" / "Dataset_A"
+    new_root.mkdir(parents=True)
+    for n in ("Dataset_A_001.nii.gz", "Dataset_A_001_segm.nii.gz"):
+        (new_root / n).write_bytes(b"x")
+    work = tmp_path / "work"
+    cfg = load_config(None, [f"paths.work_dir={work}", f"paths.scratch_dir={work}",
+                             f"paths.beamster_root={tmp_path / 'input' / 'beamster-download' / 'beamster'}",
+                             "data.beamster.resample_mm=null"])
+    old = "/kaggle/working/beamster/dataset/Dataset_A/"
+    pd.DataFrame({"scan_id": ["Dataset_A_001"], "t1post": [old + "Dataset_A_001.nii.gz"],
+                  "seg": [old + "Dataset_A_001_segm.nii.gz"]}).to_csv(pl._w(cfg, "manifests", "beamster_scans.csv"), index=False)
+    df = pl.beamster_frame(cfg)
+    assert df.t1post[0] == str(new_root / "Dataset_A_001.nii.gz")
+    assert df.seg[0] == str(new_root / "Dataset_A_001_segm.nii.gz")
+
+    # same files un-gzipped (what a Kaggle dataset made from them contains)
+    for n in ("Dataset_A_001.nii.gz", "Dataset_A_001_segm.nii.gz"):
+        (new_root / n).rename(new_root / n.removesuffix(".gz"))
+    df = pl.beamster_frame(cfg)
+    assert df.t1post[0] == str(new_root / "Dataset_A_001.nii")
+    assert df.seg[0] == str(new_root / "Dataset_A_001_segm.nii")
