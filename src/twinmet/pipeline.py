@@ -411,15 +411,15 @@ def choose_threshold(cfg, workers: int = 3) -> float:
 
 
 def _resample_one(args):
-    r, out_dir, spacing_zyx, margin_mm = args
+    (scan_id, t1post_path, seg_path), out_dir, spacing_zyx, margin_mm = args
     import SimpleITK as sitk
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    img_p, seg_p = out_dir / f"{r.scan_id}_t1post.nii.gz", out_dir / f"{r.scan_id}_seg.nii.gz"
+    img_p, seg_p = out_dir / f"{scan_id}_t1post.nii.gz", out_dir / f"{scan_id}_seg.nii.gz"
     if img_p.exists() and seg_p.exists():
         return str(img_p), str(seg_p)
-    img = sitk.ReadImage(str(r.t1post))
-    seg = sitk.ReadImage(str(r.seg))
+    img = sitk.ReadImage(str(t1post_path))
+    seg = sitk.ReadImage(str(seg_path))
     arr = sitk.GetArrayViewFromImage(img)
     nz = np.argwhere(arr != 0)                              # skull-stripped: crop the empty field of view
     sp_zyx = np.asarray(img.GetSpacing()[::-1])
@@ -461,7 +461,7 @@ def beamster_frame(cfg, workers: int = 3) -> pd.DataFrame:
     if not sp:
         return df
     out = _scratch(cfg, "beamster_rs", "x").parent
-    jobs = [(r, out, np.asarray(sp, float), 10.0) for r in df.itertuples()]
+    jobs = [((r.scan_id, r.t1post, r.seg), out, np.asarray(sp, float), 10.0) for r in df.itertuples()]
     todo = sum(not (out / f"{r.scan_id}_t1post.nii.gz").exists() for r in df.itertuples())
     if todo:
         print(f"BEAMSTER: crop + resample {todo} scans to {sp} mm -> {out}", flush=True)
