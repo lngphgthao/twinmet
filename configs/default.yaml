@@ -41,7 +41,7 @@ data:
     resample_mm: [1.5, 0.8594, 0.8594]
     patient_id_regex: "^(.*)$" # one scan per patient
   small_lesion_mm3: 100.0 # primary endpoint: lesions < 100 mm^3
-  size_bins_mm3: [0, 10, 100, 1000, 1.0e9]
+  size_bins_mm3: [0, 10, 100, 1000, 1.0e+9]
 
 split:
   # Locked patient-level split (IDs only) committed to the repo; created once from the rules below

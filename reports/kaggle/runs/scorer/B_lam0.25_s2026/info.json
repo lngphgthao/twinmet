@@ -1,0 +1,10 @@
+{
+  "cell": "B",
+  "fov": "core",
+  "partner": "matched",
+  "lambda": 0.25,
+  "seed": 2026,
+  "best_val": 0.6614173228346457,
+  "n_pool": 2905,
+  "n_pairs": 193
+}
